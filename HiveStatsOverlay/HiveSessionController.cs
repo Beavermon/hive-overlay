@@ -10,7 +10,7 @@ namespace HiveStatsOverlay;
 internal sealed partial class HiveSessionController : IDisposable
 {
     private static readonly TimeSpan RosterSettleDelay = TimeSpan.FromMilliseconds(750);
-    private static readonly TimeSpan FailedStatsRetryInterval = TimeSpan.FromSeconds(21);
+    private static readonly TimeSpan FailedStatsRetryInterval = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan RosterAbsenceGrace = TimeSpan.FromSeconds(3);
 
     private readonly HiveApiClient api;
@@ -23,16 +23,17 @@ internal sealed partial class HiveSessionController : IDisposable
     private DateTimeOffset nextRosterPoll = DateTimeOffset.MinValue;
     private DateTimeOffset rosterCaptureReadyAt = DateTimeOffset.MinValue;
     private DateTimeOffset nextFailedStatsRetry = DateTimeOffset.MinValue;
-    private int requestedStatsMode;
-    private int statsModeRefreshRequested;
     private int currentGame;
     private int dimensionTransitionGame;
     private long lobbyGeneration;
     private string gameCode = "";
     private string localUsername = "";
+    private HashSet<string> excludedUsernames = new(StringComparer.OrdinalIgnoreCase);
+    private int excludedUsernameRefreshRequested;
     private volatile bool isHive;
     private volatile bool isInMatch;
     private bool matchStarted;
+    private bool hiveConnectionCheckPending = true;
     private bool connectionPollingEnabled = true;
     private bool waitingForNextGame;
     private string completedServer = "";
@@ -69,6 +70,7 @@ internal sealed partial class HiveSessionController : IDisposable
     private void OnSessionJoined()
     {
         isHive = false;
+        hiveConnectionCheckPending = true;
         waitingForNextGame = false;
         completedServer = "";
         Volatile.Write(ref dimensionTransitionGame, (int)HiveGame.Unknown);
@@ -116,12 +118,20 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private void OnTick()
     {
-        if (Interlocked.Exchange(ref statsModeRefreshRequested, 0) != 0)
-            RefreshStatsMode();
+        if (Interlocked.Exchange(ref excludedUsernameRefreshRequested, 0) != 0)
+            RemoveExcludedRosterEntry();
 
         bool wasHive = isHive;
-        if (IsHiveConnection())
-            isHive = true;
+        if (hiveConnectionCheckPending && Onix.LocalPlayer is not null && Onix.World is not null)
+        {
+            string connected = Onix.ConnectionInfo.ConnectedIp ?? "";
+            string joined = Onix.ConnectionInfo.JoinedIp ?? "";
+            if (connected.Length != 0 || joined.Length != 0)
+            {
+                isHive = IsHiveConnection();
+                hiveConnectionCheckPending = false;
+            }
+        }
 
         if (!isHive)
         {
@@ -201,6 +211,8 @@ internal sealed partial class HiveSessionController : IDisposable
         }
 
         current.RemoveWhere(eliminatedPlayers.ContainsKey);
+        current.RemoveWhere(IsExcludedUsername);
+        RemoveExcludedRosterEntry();
 
         if (!matchStarted || !game.RemovesEliminatedPlayers())
         {
@@ -215,18 +227,17 @@ internal sealed partial class HiveSessionController : IDisposable
             ReconcileRosterAbsences(current, now);
 
         long generation = Volatile.Read(ref lobbyGeneration);
-        PlayerStatsMode mode = (PlayerStatsMode)Volatile.Read(ref requestedStatsMode);
         foreach (string username in current)
         {
-            if (eliminatedPlayers.ContainsKey(username))
+            if (eliminatedPlayers.ContainsKey(username) || IsExcludedUsername(username))
                 continue;
             if (rows.TryAdd(username, new OverlayRow(username, PlayerStats.Loading(username))))
-                backgroundTasks.Track(FetchForRosterAsync(username, game, mode, generation, sessionCancellation.Token));
+                backgroundTasks.Track(FetchForRosterAsync(username, game, generation, sessionCancellation.Token));
             else if (retryFailedStats && rows.TryGetValue(username, out OverlayRow? row) && IsRetryable(row.Stats.Status))
             {
                 OverlayRow loading = new(username, PlayerStats.Loading(username));
                 if (rows.TryUpdate(username, loading, row))
-                    backgroundTasks.Track(FetchForRosterAsync(username, game, mode, generation, sessionCancellation.Token));
+                    backgroundTasks.Track(FetchForRosterAsync(username, game, generation, sessionCancellation.Token));
             }
         }
     }
@@ -262,11 +273,11 @@ internal sealed partial class HiveSessionController : IDisposable
     private static bool IsRetryable(PlayerStatsStatus status) =>
         status is PlayerStatsStatus.RateLimited or PlayerStatsStatus.Unavailable or PlayerStatsStatus.InvalidResponse;
 
-    private async Task FetchForRosterAsync(string username, HiveGame game, PlayerStatsMode mode, long generation, CancellationToken cancellationToken)
+    private async Task FetchForRosterAsync(string username, HiveGame game, long generation, CancellationToken cancellationToken)
     {
         try
         {
-            PlayerStats stats = await api.GetPlayerAsync(username, game, mode, cancellationToken);
+            PlayerStats stats = await api.GetPlayerAsync(username, game, cancellationToken);
             if (generation != Volatile.Read(ref lobbyGeneration) || game != CurrentGame || cancellationToken.IsCancellationRequested)
                 return;
 
@@ -289,7 +300,8 @@ internal sealed partial class HiveSessionController : IDisposable
             }
         }
 
-        return false;
+        return messages.Any(response =>
+            IsConnectionStatusMessage(response.Message) || response.MessageParams.Any(IsConnectionStatusMessage));
     }
 
     private bool OnChatReceive(string message, string _, string __, ChatMessageType ___)
@@ -301,6 +313,9 @@ internal sealed partial class HiveSessionController : IDisposable
             return true;
         }
 
+        if (IsConnectionStatusMessage(cleaned))
+            return true;
+
         if (!isHive)
             return false;
 
@@ -308,12 +323,11 @@ internal sealed partial class HiveSessionController : IDisposable
         ObserveMatchStartSignal(cleaned);
         ObserveRosterRemovalSignal(cleaned);
         ObserveMatchEndSignal(cleaned);
-        bool isConnectionResponse = cleaned.Contains("You are connected to", StringComparison.OrdinalIgnoreCase);
-        if (!isConnectionResponse)
-            return false;
-
-        return true;
+        return false;
     }
+
+    private static bool IsConnectionStatusMessage(string value) =>
+        StripFormatting(value).Contains("You are connected to", StringComparison.OrdinalIgnoreCase);
 
     private bool OnTitleChanged(string title)
     {
@@ -574,23 +588,24 @@ internal sealed partial class HiveSessionController : IDisposable
         eliminatedPlayers.Clear();
     }
 
-    public void RequestStatsMode(PlayerStatsMode mode)
+    public void RequestExcludedUsername(string username)
     {
-        Volatile.Write(ref requestedStatsMode, (int)mode);
-        Interlocked.Exchange(ref statsModeRefreshRequested, 1);
+        HashSet<string> excluded = username
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(name => name.Length != 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Volatile.Write(ref excludedUsernames, excluded);
+        Interlocked.Exchange(ref excludedUsernameRefreshRequested, 1);
     }
 
-    private void RefreshStatsMode()
+    private bool IsExcludedUsername(string username) => Volatile.Read(ref excludedUsernames).Contains(username);
+
+    private void RemoveExcludedRosterEntry()
     {
-        ReplaceSessionCancellation();
-        Interlocked.Increment(ref lobbyGeneration);
-        rows.Clear();
-        missingPlayers.Clear();
-        if (isInMatch)
+        foreach (string excluded in Volatile.Read(ref excludedUsernames))
         {
-            rosterCaptureReadyAt = DateTimeOffset.MinValue;
-            nextRosterPoll = DateTimeOffset.MinValue;
-            nextFailedStatsRetry = DateTimeOffset.UtcNow + FailedStatsRetryInterval;
+            rows.TryRemove(excluded, out _);
+            missingPlayers.TryRemove(excluded, out _);
         }
     }
 

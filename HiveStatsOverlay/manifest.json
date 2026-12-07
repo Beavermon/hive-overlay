@@ -2,7 +2,7 @@
   "uuid": "ea6627bc-3d71-4a49-b55c-e24df6c23f6c",
   "plugin_name": "Hive Stats Overlay",
   "plugin_author": "BeavermonE",
-  "plugin_description": "Displays Hive stats of players in your lobby",
+  "plugin_description": "Displays Hive stats of players in your game",
   "plugin_version": "1.2.0",
   "game_version": "1.26.50",
   "supported_game_version_ranges": [

@@ -27,8 +27,8 @@ public sealed class HiveStatsOverlayPlugin : OnixPluginBase
         api ??= new HiveApiClient(Path.Combine(PluginPersistentDataPath, "stats-cache.json"), PluginEjectionCancellationToken);
         settings ??= new HiveStatsSettings(PluginDisplayModule);
         session = new HiveSessionController(api, PluginEjectionCancellationToken);
-        settings.StatsModeChanged += session.RequestStatsMode;
-        session.RequestStatsMode(settings.Mode);
+        settings.ExcludedUsernameChanged += session.RequestExcludedUsername;
+        session.RequestExcludedUsername(settings.ExcludedUsername.ValueText);
         session.Start();
         visual ??= new HiveStatsVisual(session, SaveManager, settings);
     }
@@ -38,7 +38,9 @@ public sealed class HiveStatsOverlayPlugin : OnixPluginBase
         visual?.Dispose();
         visual = null;
         if (settings is not null && session is not null)
-            settings.StatsModeChanged -= session.RequestStatsMode;
+        {
+            settings.ExcludedUsernameChanged -= session.RequestExcludedUsername;
+        }
         session?.Dispose();
         session = null;
     }

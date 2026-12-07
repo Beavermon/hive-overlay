@@ -9,17 +9,16 @@ internal sealed class HiveStatsSettings
     public readonly OnixSettingFloat Rounding;
     public readonly OnixSettingFloat BackgroundOpacity;
     public readonly OnixSettingFloat BorderOpacity;
-    public readonly OnixSettingBool LandscapeMode;
     public readonly OnixSettingFloat TableWidth;
     public readonly OnixSettingFloat TableHeight;
     public readonly OnixSettingBool NickDetection;
-    public readonly OnixSettingEnum StatsMode;
+    public readonly OnixSettingTextbox ExcludedUsername;
     public readonly OnixSettingBool RenderDummyTable;
     public readonly OnixSettingCategory LayoutCategory;
     public readonly OnixSettingCategory MiscCategory;
     private readonly Dictionary<HiveGame, GameDisplaySettings> games = [];
 
-    public event Action<PlayerStatsMode>? StatsModeChanged;
+    public event Action<string>? ExcludedUsernameChanged;
 
     public HiveStatsSettings(OnixModule module)
     {
@@ -27,21 +26,20 @@ internal sealed class HiveStatsSettings
         Rounding = new OnixSettingFloat(module, "Rounding", "rounding", 4f, 0f, 16f);
         BackgroundOpacity = new OnixSettingFloat(module, "Background Opacity", "background_opacity", 0.94f, 0f, 1f);
         BorderOpacity = new OnixSettingFloat(module, "Border Opacity", "border_opacity", 0.82f, 0f, 1f);
-        LayoutCategory = new OnixSettingCategory(module, "Layout", "Customize the table dimensions and orientation.", 3, true);
-        LandscapeMode = new OnixSettingBool(module, "Landscape Mode", "landscape_mode", false, "Split players into two side-by-side tables for a wider, shorter layout.");
-        TableWidth = new OnixSettingFloat(module, "Table Width", "table_width", 1f, 1f, 3f, "Adjust horizontal table spacing. Use UI Scale to shrink the full overlay.");
-        TableHeight = new OnixSettingFloat(module, "Table Length", "table_length", 1f, 1f, 3f, "Adjust vertical table spacing and total length. Use UI Scale to shrink the full overlay.");
+        LayoutCategory = new OnixSettingCategory(module, "Layout", "Customize the table dimensions and orientation.", 2, true);
+        TableWidth = new OnixSettingFloat(module, "Table Width", "table_width", 1f, 0.25f, 3f, "Adjust horizontal table spacing. Use UI Scale to shrink the full overlay.");
+        TableHeight = new OnixSettingFloat(module, "Table Length", "table_length", 1f, 0.25f, 3f, "Adjust vertical table spacing and total length. Use UI Scale to shrink the full overlay.");
         MiscCategory = new OnixSettingCategory(module, "Misc", "Other overlay options.", 3, true);
-        StatsMode = new OnixSettingEnum(
+        ExcludedUsername = new OnixSettingTextbox(
             module,
-            "Stats Mode",
-            "stats_mode",
-            (int)PlayerStatsMode.AllTime,
-            Entries([(PlayerStatsMode.AllTime, "All Time"), (PlayerStatsMode.Monthly, "Monthly")]),
-            "Choose all-time or current-month match statistics.",
-            (_, setting, _) => StatsModeChanged?.Invoke((PlayerStatsMode)((OnixSettingEnum)setting).Value)
+            "Excluded Username",
+            "excluded_username",
+            "",
+            256,
+            "Exclude the OPPS from showing up, separate names using commas.",
+            (_, setting, _) => ExcludedUsernameChanged?.Invoke(((OnixSettingTextbox)setting).ValueText)
         );
-        NickDetection = new OnixSettingBool(module, "Nick Detection (Experimental)", "nick_detection", true, "Highlights usernames missing from Hive's player registry. This is heuristic and may not be 100% accurate.");
+        NickDetection = new OnixSettingBool(module, "Nick Detection", "nick_detection", true, "Highlights usernames missing from Hive's player registry. This is heuristic and may not be 100% accurate.");
         RenderDummyTable = new OnixSettingBool(module, "Render Dummy Table", "render_dummy_table", false, "Show sample rows anywhere for visual testing, including a probable nick.");
         AddGame(module, HiveGame.BedWars, "bed", PlayerSortMode.Wins,
             [(PlayerSortMode.Wins, "Wins"), (PlayerSortMode.Fkdr, "FKDR"), (PlayerSortMode.Kdr, "KD"), (PlayerSortMode.WinRate, "Winrate"), (PlayerSortMode.Level, "Level"), (PlayerSortMode.Name, "Name")],
@@ -76,7 +74,7 @@ internal sealed class HiveStatsSettings
         (StatColumn Column, string Label)[] columns,
         StatColumn[]? disabledByDefault = null)
     {
-        new OnixSettingCategory(module, game.Title(), $"Choose {game.Title()} columns and sorting.", columns.Length + 1, false);
+        new OnixSettingCategory(module, game.Title(), "", columns.Length + 1, false);
         string sortKey = game == HiveGame.BedWars ? "sort_by" : $"{key}_sort_by";
         OnixSettingEnum sort = new(module, "Sort By", sortKey, (int)defaultSort, Entries(sortEntries));
         Dictionary<StatColumn, OnixSettingBool> toggles = [];
@@ -115,7 +113,6 @@ internal sealed class HiveStatsSettings
     private static OnixSettingEnum.EnumEntries Entries<T>((T Value, string Label)[] values) where T : Enum =>
         new(values.Select(value => new OnixSettingEnum.EnumEntry(Convert.ToInt32(value.Value), value.Label)).ToList());
 
-    public PlayerStatsMode Mode => (PlayerStatsMode)StatsMode.Value;
     public GameDisplaySettings ForGame(HiveGame game) => games.TryGetValue(game, out GameDisplaySettings? value) ? value : games[HiveGame.BedWars];
 }
 

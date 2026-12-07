@@ -25,14 +25,15 @@ internal sealed class HiveStatsVisual : IDisposable
     private static readonly ColorF Yellow = new(255, 213, 79, 255);
     private static readonly ColorF LightGray = new(192, 192, 192, 255);
     private static readonly IReadOnlyList<OverlayRow> DummyRows = [
-        Dummy("PrestigeV", 100, 5, 1200, 1080, 12000, 800, 8400, 2600),
-        Dummy("PrestigeIV", 80, 4, 900, 720, 5200, 650, 3000, 1400),
-        Dummy("PrestigeIII", 50, 3, 600, 360, 2100, 600, 1200, 700),
-        Dummy("PrestigeII", 30, 2, 300, 135, 700, 350, 420, 210),
-        Dummy("PrestigeI", 25, 1, 180, 63, 300, 180, 180, 90),
-        Dummy("YellowLevel", 20, 0, 100, 25, 120, 100, 60, 40),
-        Dummy("GoldLevel", 10, 0, 50, 8, 40, 50, 18, 12),
-        Dummy("PossibleNick", PlayerStatsStatus.Nicked)
+        Dummy("BeavermonE", 100, 5, 1200, 1080, 12000, 800, 8400, 2600),
+        Dummy("beavermon2", 80, 4, 900, 720, 5200, 650, 3000, 1400),
+        Dummy("beaverbum3", 50, 3, 600, 360, 2100, 600, 1200, 700),
+        Dummy("bubububbubu", 30, 2, 300, 135, 700, 350, 420, 210),
+        Dummy("beaver5", 25, 1, 180, 63, 300, 180, 180, 90),
+        Dummy("beaver6", 20, 0, 100, 25, 120, 100, 60, 40),
+        Dummy("beavermon7", 10, 0, 50, 8, 40, 50, 18, 12),
+        Dummy("beavereight", PlayerStatsStatus.NoData),
+        Dummy("Nick", PlayerStatsStatus.Nicked)
     ];
 
     private readonly HiveSessionController session;
@@ -47,7 +48,7 @@ internal sealed class HiveStatsVisual : IDisposable
         this.settings = settings;
         module = new OnixModuleVisual(
             "Hive Stats Overlay",
-            "Displays Hive stats of players in your lobby",
+            "Displays Hive stats of players in your game",
             new Vec2(20, 50),
             OnixModuleVisual.VisualAnchor.TopLeft,
             new Vec2(300, 45),
@@ -76,18 +77,19 @@ internal sealed class HiveStatsVisual : IDisposable
         IReadOnlyList<OverlayRow> rows = SortRows(renderDummy ? DummyRows : session.Snapshot(), game);
         List<TableColumn> columns = GetColumns(game);
         FitColumns(gfx, columns, rows, scale);
-        int paneCount = settings.LandscapeMode.Value && rows.Count > 1 ? 2 : 1;
-        int rowsPerPane = (rows.Count + paneCount - 1) / paneCount;
-        float paneWidth = columns.Sum(column => column.Width) * scale * settings.TableWidth.Value;
-        float tableWidth = paneWidth * paneCount;
-        float cellPadding = CellPadding * scale * settings.TableHeight.Value;
+        int rowsPerPane = rows.Count;
+        float paneWidth = columns.Sum(column => ScaledColumnWidth(column, scale, settings.TableWidth.Value));
+        float tableWidth = paneWidth;
         float tableTextHeight = gfx.MeasureText("Ag", TextScale * scale).Y;
-        float headerHeight = tableTextHeight + cellPadding * 2;
-        float rowHeight = tableTextHeight + cellPadding * 2;
+        float tableHeightScale = settings.TableHeight.Value;
+        float verticalPadding = CellPadding * scale * Math.Min(tableHeightScale, 1f);
+        float contentHeight = tableTextHeight * Math.Max(tableHeightScale, 1f);
+        float headerHeight = contentHeight + verticalPadding * 2;
+        float rowHeight = contentHeight + verticalPadding * 2;
         string gameTitle = game.Title();
         float titleScale = TitleTextScale * scale;
         Vec2 titleSize = gfx.MeasureText(gameTitle, titleScale);
-        float titleHeight = titleSize.Y * settings.TableHeight.Value;
+        float titleHeight = titleSize.Y * Math.Max(tableHeightScale, 1f);
         float height = titleHeight + headerHeight + rowsPerPane * rowHeight;
         visual.Size = new Vec2(tableWidth, height);
 
@@ -99,14 +101,12 @@ internal sealed class HiveStatsVisual : IDisposable
         float titleY = area.Y + (titleHeight - titleSize.Y) / 2;
         float titleX = area.X + TitleInset * scale;
         gfx.RenderText(new Vec2(titleX, titleY), Gold, gameTitle, titleScale);
-        string modeTitle = settings.Mode == PlayerStatsMode.Monthly ? "monthly stats" : "all-time stats";
+        const string modeTitle = "all-time stats";
         gfx.RenderText(new Vec2(titleX + titleSize.X + TitleGap * scale, titleY), LightGray, modeTitle, titleScale);
-
         float tableLeft = area.X;
         float tableTop = area.Y + titleHeight;
         DrawBorder(gfx, tableLeft, area.Y, tableLeft + tableWidth, tableTop, scale, grid);
-        for (int pane = 0; pane < paneCount; pane++)
-            DrawPane(gfx, columns, rows.Skip(pane * rowsPerPane).Take(rowsPerPane).ToArray(), tableLeft + pane * paneWidth, tableTop, paneWidth, rowsPerPane, headerHeight, rowHeight, cellPadding, scale, grid);
+        DrawPane(gfx, columns, rows, tableLeft, tableTop, paneWidth, rowsPerPane, headerHeight, rowHeight, tableTextHeight, scale, grid);
     }
 
     private void DrawPane(
@@ -119,7 +119,7 @@ internal sealed class HiveStatsVisual : IDisposable
         int rowCount,
         float headerHeight,
         float rowHeight,
-        float cellPadding,
+        float textHeight,
         float scale,
         ColorF grid
     )
@@ -142,12 +142,11 @@ internal sealed class HiveStatsVisual : IDisposable
         }
 
         DrawGrid(gfx, columns, left, top, right, bottom, rowCount, headerHeight, rowHeight, scale, grid, settings.TableWidth.Value);
-        DrawColumns(gfx, columns, left, top + cellPadding, scale, null, settings.TableWidth.Value);
-        float y = top + headerHeight + cellPadding;
-        foreach (OverlayRow row in rows)
+        DrawColumns(gfx, columns, left, top + (headerHeight - textHeight) / 2, scale, null, settings.TableWidth.Value);
+        for (int index = 0; index < rows.Count; index++)
         {
-            DrawColumns(gfx, columns, left, y, scale, row, settings.TableWidth.Value);
-            y += rowHeight;
+            float y = top + headerHeight + index * rowHeight + (rowHeight - textHeight) / 2;
+            DrawColumns(gfx, columns, left, y, scale, rows[index], settings.TableWidth.Value);
         }
     }
 
@@ -205,26 +204,36 @@ internal sealed class HiveStatsVisual : IDisposable
             float contentWidth = gfx.MeasureText(column.Header, textScale).X;
             foreach (OverlayRow row in rows)
                 contentWidth = Math.Max(contentWidth, gfx.MeasureText(GetValue(column.Kind, row), textScale).X);
-            column.Width = contentWidth / scale + CellPadding * 2;
+            column.TextWidth = contentWidth / scale;
         }
     }
 
     private void DrawColumns(RendererCommon2D gfx, IReadOnlyList<TableColumn> columns, float left, float y, float scale, OverlayRow? row, float widthScale)
     {
         float x = left;
-        foreach (TableColumn column in columns)
+        for (int index = 0; index < columns.Count; index++)
         {
+            TableColumn column = columns[index];
             string value = row is null ? column.Header : GetValue(column.Kind, row);
             ColorF color = row is null ? Text : GetColor(column.Kind, row);
-            float textX = x + CellPadding * scale;
-            if (row is not null && column.Kind != StatColumn.Player)
-            {
-                float textWidth = gfx.MeasureText(value, TextScale * scale).X;
-                textX = x + column.Width * scale * widthScale - CellPadding * scale - textWidth;
-            }
+            float textWidth = gfx.MeasureText(value, TextScale * scale).X;
+            float lineWidth = Math.Max(scale, 1f);
+            float cellWidth = ScaledColumnWidth(column, scale, widthScale);
+            float cellTextLeft = x + lineWidth;
+            float cellTextRight = x + cellWidth - (index == columns.Count - 1 ? lineWidth : 0f);
+            float textX = cellTextLeft + (cellTextRight - cellTextLeft - textWidth) / 2;
             Draw(gfx, textX, y, value, color, scale);
-            x += column.Width * scale * widthScale;
+            x += cellWidth;
         }
+    }
+
+    private static float ScaledColumnWidth(TableColumn column, float scale, float widthScale)
+    {
+        float contentWidth = column.TextWidth * scale;
+        float padding = CellPadding * scale;
+        return widthScale < 1f
+            ? contentWidth + padding * 2 * widthScale
+            : (contentWidth + padding * 2) * widthScale;
     }
 
     private string GetValue(StatColumn kind, OverlayRow row) => kind switch
@@ -321,7 +330,7 @@ internal sealed class HiveStatsVisual : IDisposable
         gfx.FillRectangle(new Rect(x, top, x + lineWidth, bottom), grid);
         for (int index = 0; index < columns.Count; index++)
         {
-            x += columns[index].Width * scale * widthScale;
+            x += ScaledColumnWidth(columns[index], scale, widthScale);
             float lineX = index == columns.Count - 1 ? right - lineWidth : x;
             gfx.FillRectangle(new Rect(lineX, top, lineX + lineWidth, bottom), grid);
         }
@@ -377,15 +386,16 @@ internal sealed class HiveStatsVisual : IDisposable
     }
 
     private static bool HasNumericStats(PlayerStats stats) =>
-        stats.Status is PlayerStatsStatus.Ready or PlayerStatsStatus.NoData;
+        stats.Status == PlayerStatsStatus.Ready;
 
     private string StatusText(PlayerStatsStatus status) => status switch
     {
         PlayerStatsStatus.Loading => "...",
-        PlayerStatsStatus.NoData => "N/A",
+        PlayerStatsStatus.NoData => "n/a",
         PlayerStatsStatus.RateLimited => "429",
+        PlayerStatsStatus.Unauthorized => "401",
         PlayerStatsStatus.InvalidResponse => "ERR",
-        PlayerStatsStatus.Nicked => "N/A",
+        PlayerStatsStatus.Nicked => "n/a",
         _ => "OFF"
     };
 
@@ -454,6 +464,6 @@ internal sealed class HiveStatsVisual : IDisposable
     {
         public string Header { get; } = header;
         public StatColumn Kind { get; } = kind;
-        public float Width { get; set; }
+        public float TextWidth { get; set; }
     }
 }

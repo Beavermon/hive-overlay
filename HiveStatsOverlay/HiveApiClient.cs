@@ -6,20 +6,26 @@ namespace HiveStatsOverlay;
 
 internal sealed class HiveApiClient : IDisposable
 {
-    private static readonly TimeSpan SuccessTtl = TimeSpan.FromMinutes(65);
-    private static readonly TimeSpan SuccessRetention = TimeSpan.FromHours(24);
-    private static readonly TimeSpan NoDataTtl = TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan NickedTtl = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan FailureTtl = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan SuccessTtl = TimeSpan.FromHours(6);
+    private static readonly TimeSpan SuccessRetention = TimeSpan.FromHours(72);
+    private static readonly TimeSpan NoDataTtl = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan NickedTtl = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan UnauthorizedTtl = TimeSpan.FromHours(6);
+    private static readonly TimeSpan FailureTtl = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan MinimumRequestSpacing = TimeSpan.FromMilliseconds(500);
     private const int MaxCacheEntries = 1024;
+    private static readonly HiveGame[] SupportedGames = Enum.GetValues<HiveGame>()
+        .Where(game => game != HiveGame.Unknown && game.ApiCode().Length != 0)
+        .ToArray();
 
     private readonly HttpClient http;
-    private readonly SemaphoreSlim concurrency = new(3, 3);
+    private readonly SemaphoreSlim concurrency = new(1, 1);
     private readonly Dictionary<string, CacheEntry> cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Task<PlayerStats>> inFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task<IReadOnlyDictionary<HiveGame, PlayerStats>>> inFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly object gate = new();
     private readonly string? cachePath;
     private readonly CancellationToken shutdownToken;
+    private DateTimeOffset nextRequestAt = DateTimeOffset.MinValue;
     private bool disposed;
 
     public HiveApiClient(string? cachePath, CancellationToken shutdownToken)
@@ -36,110 +42,163 @@ internal sealed class HiveApiClient : IDisposable
         LoadCache();
     }
 
-    public Task<PlayerStats> GetPlayerAsync(string username, HiveGame game, PlayerStatsMode mode, CancellationToken cancellationToken)
+    public Task<PlayerStats> GetPlayerAsync(string username, HiveGame game, CancellationToken cancellationToken)
     {
         string normalized = Normalize(username);
-        string cacheKey = $"hivebackpack-v1:{game.ApiCode()}:{(int)mode}:{normalized}";
+        string cacheKey = CacheKey(normalized, game);
         lock (gate)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            if (cache.TryGetValue(cacheKey, out CacheEntry? cached))
-            {
-                if (cached.ExpiresAt > now)
-                    return Task.FromResult(cached.Stats with { Username = username });
-                if (cached.RetainUntil <= now)
-                    cache.Remove(cacheKey);
-            }
+            if (TryReadCache(cacheKey, now) is { } cached)
+                return Task.FromResult(cached with { Username = username });
+
+            string previousCacheKey = $"hivebackpack-v2:{game.ApiCode()}:{normalized}";
+            if (TryReadCache(previousCacheKey, now) is { } previousCached)
+                return Task.FromResult(previousCached with { Username = username });
 
             TrimCache(now);
-            if (inFlight.TryGetValue(cacheKey, out Task<PlayerStats>? existing))
-                return existing.WaitAsync(cancellationToken);
+            if (!inFlight.TryGetValue(normalized, out Task<IReadOnlyDictionary<HiveGame, PlayerStats>>? profileRequest))
+            {
+                profileRequest = FetchAndCacheProfileAsync(username, normalized, shutdownToken);
+                inFlight[normalized] = profileRequest;
+            }
 
-            Task<PlayerStats> request = FetchAndCacheAsync(username, game, mode, cacheKey, shutdownToken);
-            inFlight[cacheKey] = request;
-            return request.WaitAsync(cancellationToken);
+            return GetGameFromProfileAsync(profileRequest, game, username, cancellationToken);
         }
     }
 
-    private async Task<PlayerStats> FetchAndCacheAsync(string username, HiveGame game, PlayerStatsMode mode, string cacheKey, CancellationToken cancellationToken)
+    private PlayerStats? TryReadCache(string cacheKey, DateTimeOffset now)
     {
-        PlayerStats result;
-        TimeSpan ttl;
+        if (cache.TryGetValue(cacheKey, out CacheEntry? cached))
+        {
+            if (cached.ExpiresAt > now)
+                return cached.Stats;
+            if (cached.RetainUntil <= now)
+                cache.Remove(cacheKey);
+        }
+        return null;
+    }
+
+    private static async Task<PlayerStats> GetGameFromProfileAsync(
+        Task<IReadOnlyDictionary<HiveGame, PlayerStats>> profileRequest,
+        HiveGame game,
+        string username,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<HiveGame, PlayerStats> profile = await profileRequest.WaitAsync(cancellationToken);
+        return profile.TryGetValue(game, out PlayerStats? stats) && stats is not null
+            ? stats with { Username = username }
+            : Error(username, PlayerStatsStatus.InvalidResponse);
+    }
+
+    private async Task<IReadOnlyDictionary<HiveGame, PlayerStats>> FetchAndCacheProfileAsync(
+        string username,
+        string normalized,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<HiveGame, PlayerStats> results;
         try
         {
-            result = await FetchPlayerAsync(username, game, mode, cancellationToken);
-            ttl = result.Status switch
+            results = await FetchPlayerProfileAsync(username, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            lock (gate)
+                inFlight.Remove(normalized);
+            throw;
+        }
+        catch (Exception)
+        {
+            results = SupportedGames.ToDictionary(game => game, game => Error(username, PlayerStatsStatus.Unavailable));
+        }
+
+        try
+        {
+            lock (gate)
             {
-                PlayerStatsStatus.Ready => SuccessTtl,
-                PlayerStatsStatus.NoData => NoDataTtl,
-                PlayerStatsStatus.Nicked => NickedTtl,
-                PlayerStatsStatus.RateLimited => RateLimitTtl(result),
-                _ => FailureTtl
-            };
+                CacheProfileResults(username, normalized, results, DateTimeOffset.UtcNow);
+                SaveCache();
+            }
+            return results;
         }
         finally
         {
             lock (gate)
-                inFlight.Remove(cacheKey);
+                inFlight.Remove(normalized);
         }
+    }
 
-        lock (gate)
+    private void CacheProfileResults(
+        string username,
+        string normalized,
+        Dictionary<HiveGame, PlayerStats> results,
+        DateTimeOffset now)
+    {
+        foreach ((HiveGame game, PlayerStats fetched) in results.ToArray())
         {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            DateTimeOffset retainUntil = result.Status == PlayerStatsStatus.Ready
-                ? now + SuccessRetention
-                : now + ttl;
+            string cacheKey = CacheKey(normalized, game);
+            PlayerStats result = fetched;
+            TimeSpan ttl = CacheTtl(result);
+            DateTimeOffset retainUntil = result.Status == PlayerStatsStatus.Ready ? now + SuccessRetention : now + ttl;
             if (result.Status != PlayerStatsStatus.Ready &&
                 cache.TryGetValue(cacheKey, out CacheEntry? stale) &&
                 stale.Stats.Status == PlayerStatsStatus.Ready &&
                 stale.RetainUntil > now)
             {
-                ttl = result.Status == PlayerStatsStatus.RateLimited ? RateLimitTtl(result) : FailureTtl;
+                ttl = result.Status switch
+                {
+                    PlayerStatsStatus.RateLimited => RateLimitTtl(result),
+                    PlayerStatsStatus.Unauthorized => UnauthorizedTtl,
+                    _ => FailureTtl
+                };
                 result = stale.Stats with { Username = username };
                 retainUntil = stale.RetainUntil;
+                results[game] = result;
             }
 
             DateTimeOffset expiresAt = now + ttl;
             if (expiresAt > retainUntil)
                 expiresAt = retainUntil;
             cache[cacheKey] = new CacheEntry(result, expiresAt, retainUntil);
-            TrimCache(now);
-            SaveCache();
         }
-        return result;
+        TrimCache(now);
     }
 
-    private async Task<PlayerStats> FetchPlayerAsync(string username, HiveGame game, PlayerStatsMode mode, CancellationToken cancellationToken)
+    private static TimeSpan CacheTtl(PlayerStats stats) => stats.Status switch
     {
-        if (mode == PlayerStatsMode.AllTime)
-            return await FetchAllTimeAsync(username, game, cancellationToken);
+        PlayerStatsStatus.Ready => SuccessTtl,
+        PlayerStatsStatus.NoData => NoDataTtl,
+        PlayerStatsStatus.Nicked => NickedTtl,
+        PlayerStatsStatus.RateLimited => RateLimitTtl(stats),
+        PlayerStatsStatus.Unauthorized => UnauthorizedTtl,
+        _ => FailureTtl
+    };
 
-        PlayerStats allTime = await GetPlayerAsync(username, game, PlayerStatsMode.AllTime, cancellationToken);
-        if (allTime.Status != PlayerStatsStatus.Ready)
-            return allTime;
-        return await FetchMonthlyAsync(username, game, allTime, cancellationToken);
-    }
-
-    private async Task<PlayerStats> FetchAllTimeAsync(string username, HiveGame game, CancellationToken cancellationToken)
+    private async Task<Dictionary<HiveGame, PlayerStats>> FetchPlayerProfileAsync(string username, CancellationToken cancellationToken)
     {
         await concurrency.WaitAsync(cancellationToken);
         try
         {
+            TimeSpan delay;
+            lock (gate)
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                delay = nextRequestAt > now ? nextRequestAt - now : TimeSpan.Zero;
+                nextRequestAt = (delay > TimeSpan.Zero ? nextRequestAt : now) + MinimumRequestSpacing;
+            }
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, cancellationToken);
+
             string escaped = Uri.EscapeDataString(username);
-            using HttpResponseMessage response = await http.GetAsync($"players/{escaped}/statistics/all", cancellationToken);
+            using HttpResponseMessage response = await http.GetAsync($"lookup/players/{escaped}", cancellationToken);
             if (!response.IsSuccessStatusCode)
-                return await ErrorFromResponseAsync(username, response, cancellationToken);
+            {
+                PlayerStats error = await ErrorFromResponseAsync(username, response, cancellationToken);
+                return ProfileResults(error);
+            }
 
             string json = await response.Content.ReadAsStringAsync(cancellationToken);
-            return ParseAllTime(username, game, json);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            return Error(username, PlayerStatsStatus.Unavailable);
+            return ParsePlayerProfileResponse(username, json);
         }
         finally
         {
@@ -147,90 +206,63 @@ internal sealed class HiveApiClient : IDisposable
         }
     }
 
-    private async Task<PlayerStats> FetchMonthlyAsync(string username, HiveGame game, PlayerStats allTime, CancellationToken cancellationToken)
-    {
-        await concurrency.WaitAsync(cancellationToken);
-        try
-        {
-            string escaped = Uri.EscapeDataString(username);
-            using HttpResponseMessage response = await http.GetAsync($"players/{escaped}/statistics/monthly", cancellationToken);
-            if (!response.IsSuccessStatusCode)
-                return await ErrorFromResponseAsync(username, response, cancellationToken);
+    private static string CacheKey(string normalizedUsername, HiveGame game) =>
+        $"hivebackpack-v3:{normalizedUsername}:{game.ApiCode()}";
 
-            string json = await response.Content.ReadAsStringAsync(cancellationToken);
-            return MergeMonthly(allTime, game, json);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            return Error(username, PlayerStatsStatus.Unavailable);
-        }
-        finally
-        {
-            concurrency.Release();
-        }
-    }
-
-    internal PlayerStats ParseAllTime(string username, HiveGame game, string json)
+    private static Dictionary<HiveGame, PlayerStats> ParsePlayerProfileResponse(string username, string json)
     {
         try
         {
             using JsonDocument document = JsonDocument.Parse(json);
             JsonElement response = document.RootElement;
             if (response.TryGetProperty("success", out JsonElement success) && success.ValueKind == JsonValueKind.False)
-                return Error(username, PlayerStatsStatus.NoData);
-            if (!response.TryGetProperty("data", out JsonElement data) ||
-                !data.TryGetProperty("statistics", out JsonElement statistics) ||
-                statistics.ValueKind != JsonValueKind.Object)
-                return Error(username, PlayerStatsStatus.InvalidResponse);
-            if (!statistics.TryGetProperty(game.ApiCode(), out JsonElement root) || root.ValueKind == JsonValueKind.Null)
-                return Error(username, PlayerStatsStatus.NoData);
-            if (root.ValueKind != JsonValueKind.Object ||
-                (!root.TryGetProperty("xp", out _) && !root.TryGetProperty("played", out _)))
-                return Error(username, PlayerStatsStatus.NoData);
-
-            return ReadStats(username, root) with
             {
-                Level = WholeLevel(root, "level"),
-                Prestige = Int(root, "prestige")
-            };
-        }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException)
-        {
-            return Error(username, PlayerStatsStatus.InvalidResponse);
-        }
-    }
-
-    internal static PlayerStats MergeMonthly(PlayerStats allTime, HiveGame game, string json)
-    {
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(json);
-            JsonElement response = document.RootElement;
+                string errorMessage = GetErrorMessage(response);
+                PlayerStats error = Error(username,
+                    errorMessage.StartsWith("Invalid identifier", StringComparison.OrdinalIgnoreCase)
+                        ? PlayerStatsStatus.Nicked
+                        : PlayerStatsStatus.NoData);
+                return ProfileResults(error);
+            }
             if (!response.TryGetProperty("data", out JsonElement data) ||
                 !data.TryGetProperty("statistics", out JsonElement statistics) ||
                 statistics.ValueKind != JsonValueKind.Object)
-                return Error(allTime.Username, PlayerStatsStatus.InvalidResponse);
-            if (!statistics.TryGetProperty(game.ApiCode(), out JsonElement root) || root.ValueKind == JsonValueKind.Null)
-                return ClearMatchStats(allTime);
-            if (root.ValueKind != JsonValueKind.Object)
-                return Error(allTime.Username, PlayerStatsStatus.InvalidResponse);
-            PlayerStats monthly = ReadStats(allTime.Username, root);
-            return monthly with { Level = allTime.Level, Prestige = allTime.Prestige };
+                return ProfileResults(Error(username, PlayerStatsStatus.InvalidResponse));
+
+            Dictionary<HiveGame, PlayerStats> results = new(SupportedGames.Length);
+            foreach (HiveGame game in SupportedGames)
+            {
+                if (!statistics.TryGetProperty(game.ApiCode(), out JsonElement root) || root.ValueKind == JsonValueKind.Null ||
+                    root.ValueKind != JsonValueKind.Object ||
+                    (!root.TryGetProperty("xp", out _) && !root.TryGetProperty("played", out _)))
+                {
+                    results[game] = Error(username, PlayerStatsStatus.NoData);
+                    continue;
+                }
+
+                results[game] = ReadStats(username, root) with
+                {
+                    Level = WholeLevel(root, "level"),
+                    Prestige = Int(root, "prestige")
+                };
+            }
+            return results;
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException)
         {
-            return Error(allTime.Username, PlayerStatsStatus.InvalidResponse);
+            return ProfileResults(Error(username, PlayerStatsStatus.InvalidResponse));
         }
     }
+
+    private static Dictionary<HiveGame, PlayerStats> ProfileResults(PlayerStats stats) =>
+        SupportedGames.ToDictionary(game => game, _ => stats);
 
     private static async Task<PlayerStats> ErrorFromResponseAsync(string username, HttpResponseMessage response, CancellationToken cancellationToken)
     {
         if ((int)response.StatusCode == 429)
             return Error(username, PlayerStatsStatus.RateLimited, GetRetryAt(response));
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+            return Error(username, PlayerStatsStatus.Unauthorized);
         if (response.StatusCode is not (HttpStatusCode.BadRequest or HttpStatusCode.NotFound))
             return Error(username, PlayerStatsStatus.Unavailable);
 
@@ -238,11 +270,7 @@ internal sealed class HiveApiClient : IDisposable
         try
         {
             using JsonDocument document = JsonDocument.Parse(body);
-            string message = document.RootElement.TryGetProperty("error", out JsonElement error) &&
-                             error.ValueKind == JsonValueKind.Object &&
-                             error.TryGetProperty("message", out JsonElement messageValue)
-                ? messageValue.GetString() ?? ""
-                : "";
+            string message = GetErrorMessage(document.RootElement);
             return Error(username,
                 message.StartsWith("Invalid identifier", StringComparison.OrdinalIgnoreCase)
                     ? PlayerStatsStatus.Nicked
@@ -252,6 +280,21 @@ internal sealed class HiveApiClient : IDisposable
         {
             return Error(username, PlayerStatsStatus.NoData);
         }
+    }
+
+    private static string GetErrorMessage(JsonElement response)
+    {
+        if (response.TryGetProperty("error", out JsonElement error))
+        {
+            if (error.ValueKind == JsonValueKind.String)
+                return error.GetString() ?? "";
+            if (error.ValueKind == JsonValueKind.Object &&
+                error.TryGetProperty("message", out JsonElement nestedMessage))
+                return nestedMessage.GetString() ?? "";
+        }
+        return response.TryGetProperty("message", out JsonElement message) && message.ValueKind == JsonValueKind.String
+            ? message.GetString() ?? ""
+            : "";
     }
 
     private static PlayerStats ReadStats(string username, JsonElement root) => new()
@@ -270,22 +313,6 @@ internal sealed class HiveApiClient : IDisposable
         Goals = Int(root, "goals"),
         FlagsCaptured = Int(root, "flags_captured"),
         Status = PlayerStatsStatus.Ready
-    };
-
-    private static PlayerStats ClearMatchStats(PlayerStats stats) => stats with
-    {
-        Played = 0,
-        Victories = 0,
-        Kills = 0,
-        Deaths = 0,
-        FinalKills = 0,
-        BedsDestroyed = 0,
-        Murders = 0,
-        Coins = 0,
-        MurdererEliminations = 0,
-        HiderKills = 0,
-        Goals = 0,
-        FlagsCaptured = 0
     };
 
     private static int Int(JsonElement root, string name) =>
@@ -378,7 +405,7 @@ internal sealed class HiveApiClient : IDisposable
             return;
         disposed = true;
 
-        Task<PlayerStats>[] inflight;
+        Task<IReadOnlyDictionary<HiveGame, PlayerStats>>[] inflight;
         lock (gate)
         {
             inflight = inFlight.Values.ToArray();

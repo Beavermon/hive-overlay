@@ -67,15 +67,10 @@ internal enum PlayerStatsStatus
     Ready,
     NoData,
     RateLimited,
+    Unauthorized,
     Unavailable,
     InvalidResponse,
     Nicked
-}
-
-internal enum PlayerStatsMode
-{
-    AllTime,
-    Monthly
 }
 
 internal enum PlayerSortMode
