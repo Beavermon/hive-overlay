@@ -19,8 +19,10 @@ internal sealed partial class HiveSessionController : IDisposable
     private readonly ConcurrentDictionary<string, OverlayRow> rows = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> missingPlayers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> eliminatedPlayers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, char> teamColorCodes = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource sessionCancellation;
     private DateTimeOffset nextRosterPoll = DateTimeOffset.MinValue;
+    private DateTimeOffset nextTeamColorPoll = DateTimeOffset.MinValue;
     private DateTimeOffset rosterCaptureReadyAt = DateTimeOffset.MinValue;
     private DateTimeOffset nextFailedStatsRetry = DateTimeOffset.MinValue;
     private int currentGame;
@@ -50,7 +52,9 @@ internal sealed partial class HiveSessionController : IDisposable
     public HiveGame CurrentGame => (HiveGame)Volatile.Read(ref currentGame);
     public string LocalUsername => Volatile.Read(ref localUsername);
 
-    public IReadOnlyList<OverlayRow> Snapshot() => rows.Values.ToArray();
+    public IReadOnlyList<OverlayRow> Snapshot() => rows.Values
+        .Select(row => row with { TeamColorCode = teamColorCodes.TryGetValue(row.Username, out char code) ? code : null })
+        .ToArray();
 
     public void Start()
     {
@@ -158,6 +162,11 @@ internal sealed partial class HiveSessionController : IDisposable
             connectionPollingEnabled = true;
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (now >= nextTeamColorPoll)
+        {
+            nextTeamColorPoll = now + TimeSpan.FromMilliseconds(250);
+            RefreshTeamColors();
+        }
         if (connectionPollingEnabled)
         {
             connectionPollingEnabled = false;
@@ -240,6 +249,58 @@ internal sealed partial class HiveSessionController : IDisposable
                     backgroundTasks.Track(FetchForRosterAsync(username, game, generation, sessionCancellation.Token));
             }
         }
+    }
+
+    private void RefreshTeamColors()
+    {
+        if (Onix.World is not { } world)
+            return;
+
+        try
+        {
+            foreach (var connectedPlayer in world.ServerConnectedPlayers)
+            {
+                string username = CleanUsername(connectedPlayer.Username);
+                Player? player = connectedPlayer.ClientPlayer;
+                if (player is null)
+                    continue;
+
+                string nametag = player.Nametag ?? "";
+                string nametagName = CleanUsername(nametag);
+                char? code = ExtractTeamColorCode(nametag);
+                if (code.HasValue)
+                {
+                    if (username.Length != 0)
+                        teamColorCodes[username] = code.Value;
+                    if (nametagName.Length != 0)
+                        teamColorCodes[nametagName] = code.Value;
+                }
+                else
+                {
+                    if (username.Length != 0)
+                        teamColorCodes.TryRemove(username, out _);
+                    if (nametagName.Length != 0)
+                        teamColorCodes.TryRemove(nametagName, out _);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // World player enumeration is trust-gated by Onix. Keep the overlay usable without it.
+        }
+    }
+
+    private static char? ExtractTeamColorCode(string nametag)
+    {
+        for (int i = 0; i + 1 < nametag.Length; i++)
+        {
+            if (nametag[i] is not ('\u00a7' or '&'))
+                continue;
+            char code = char.ToLowerInvariant(nametag[i + 1]);
+            if ("0123456789abcdefpsij".Contains(code))
+                return code;
+        }
+        return null;
     }
 
     private void ReconcileRosterAbsences(IReadOnlySet<string> current, DateTimeOffset now)
@@ -586,6 +647,7 @@ internal sealed partial class HiveSessionController : IDisposable
         rows.Clear();
         missingPlayers.Clear();
         eliminatedPlayers.Clear();
+        teamColorCodes.Clear();
     }
 
     public void RequestExcludedUsername(string username)

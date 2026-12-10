@@ -24,6 +24,16 @@ internal sealed class HiveStatsVisual : IDisposable
     private static readonly ColorF Aqua = new(77, 208, 225, 255);
     private static readonly ColorF Yellow = new(255, 213, 79, 255);
     private static readonly ColorF LightGray = new(192, 192, 192, 255);
+    private static readonly IReadOnlyDictionary<char, ColorF> TeamColors = new Dictionary<char, ColorF>
+    {
+        ['0'] = new(0, 0, 0, 255), ['1'] = new(0, 0, 170, 255), ['2'] = new(0, 170, 0, 255),
+        ['3'] = new(0, 170, 170, 255), ['4'] = new(170, 0, 0, 255), ['5'] = new(170, 0, 170, 255),
+        ['6'] = new(255, 170, 0, 255), ['7'] = new(170, 170, 170, 255), ['8'] = new(85, 85, 85, 255),
+        ['9'] = new(85, 85, 255, 255), ['a'] = new(85, 255, 85, 255), ['b'] = new(85, 255, 255, 255),
+        ['c'] = new(255, 85, 85, 255), ['d'] = new(255, 85, 255, 255), ['e'] = new(255, 255, 85, 255),
+        ['f'] = new(255, 255, 255, 255), ['p'] = new(82, 255, 25, 255), ['s'] = new(246, 140, 10, 255),
+        ['i'] = new(211, 96, 255, 255), ['j'] = new(84, 255, 255, 255)
+    };
     private static readonly IReadOnlyList<OverlayRow> DummyRows = [
         Dummy("BeavermonE", 100, 5, 1200, 1080, 12000, 800, 8400, 2600),
         Dummy("beavermon2", 80, 4, 900, 720, 5200, 650, 3000, 1400),
@@ -262,7 +272,11 @@ internal sealed class HiveStatsVisual : IDisposable
     private ColorF GetColor(StatColumn kind, OverlayRow row)
     {
         if (kind == StatColumn.Player)
+        {
+            if (row.TeamColorCode is { } code && TeamColors.TryGetValue(code, out ColorF teamColor))
+                return teamColor;
             return IsProbableNick(row) ? Gold : Text;
+        }
         if (row.Stats.Status != PlayerStatsStatus.Ready)
             return Text;
         return kind switch
