@@ -148,6 +148,13 @@ internal sealed record PlayerStats
     };
 }
 
-internal sealed record OverlayRow(string Username, PlayerStats Stats, char? TeamColorCode = null);
+internal sealed record OverlayRow(
+    string Username,
+    PlayerStats Stats,
+    char? TeamColorCode = null,
+    PlayerHeadImage? PlayerHead = null
+);
+
+internal sealed record PlayerHeadImage(string SkinId, byte[] Pixels);
 
 internal sealed record CacheEntry(PlayerStats Stats, DateTimeOffset ExpiresAt, DateTimeOffset RetainUntil);

@@ -14,8 +14,8 @@ internal sealed class HiveStatsSettings
     public readonly OnixSettingBool NickDetection;
     public readonly OnixSettingTextbox ExcludedUsername;
     public readonly OnixSettingBool RenderDummyTable;
-    public readonly OnixSettingCategory LayoutCategory;
-    public readonly OnixSettingCategory MiscCategory;
+    public readonly OnixSettingBool ShowPlayerHeads;
+    public readonly OnixSettingBool TextShadow;
     private readonly Dictionary<HiveGame, GameDisplaySettings> games = [];
 
     public event Action<string>? ExcludedUsernameChanged;
@@ -26,10 +26,10 @@ internal sealed class HiveStatsSettings
         Rounding = new OnixSettingFloat(module, "Rounding", "rounding", 4f, 0f, 16f);
         BackgroundOpacity = new OnixSettingFloat(module, "Background Opacity", "background_opacity", 0.94f, 0f, 1f);
         BorderOpacity = new OnixSettingFloat(module, "Border Opacity", "border_opacity", 0.82f, 0f, 1f);
-        LayoutCategory = new OnixSettingCategory(module, "Layout", "Customize the table dimensions and orientation.", 2, true);
+        new OnixSettingCategory(module, "Layout", "Customize the table dimensions and orientation.", 2, true);
         TableWidth = new OnixSettingFloat(module, "Table Width", "table_width", 1f, 0.25f, 3f, "Adjust horizontal table spacing. Use UI Scale to shrink the full overlay.");
         TableHeight = new OnixSettingFloat(module, "Table Length", "table_length", 1f, 0.25f, 3f, "Adjust vertical table spacing and total length. Use UI Scale to shrink the full overlay.");
-        MiscCategory = new OnixSettingCategory(module, "Misc", "Other overlay options.", 3, true);
+        new OnixSettingCategory(module, "Misc", "Other overlay options.", 5, true);
         ExcludedUsername = new OnixSettingTextbox(
             module,
             "Excluded Username",
@@ -41,6 +41,8 @@ internal sealed class HiveStatsSettings
         );
         NickDetection = new OnixSettingBool(module, "Nick Detection", "nick_detection", true, "Highlights usernames missing from Hive's player registry. This is heuristic and may not be 100% accurate.");
         RenderDummyTable = new OnixSettingBool(module, "Render Dummy Table", "render_dummy_table", false, "Show sample rows anywhere for visual testing, including a probable nick.");
+        ShowPlayerHeads = new OnixSettingBool(module, "Show Heads", "show_player_heads", true, "Show player heads next to usernames.");
+        TextShadow = new OnixSettingBool(module, "Text Shadow", "text_shadow", true, "Draw a shadow behind overlay text.");
         AddGame(module, HiveGame.BedWars, "bed", PlayerSortMode.Wins,
             [(PlayerSortMode.Wins, "Wins"), (PlayerSortMode.Fkdr, "FKDR"), (PlayerSortMode.Kdr, "KD"), (PlayerSortMode.WinRate, "Winrate"), (PlayerSortMode.Level, "Level"), (PlayerSortMode.Name, "Name")],
             [(StatColumn.Fkdr, "FKDR"), (StatColumn.Kdr, "KD"), (StatColumn.WinRate, "Winrate"), (StatColumn.Level, "Level"), (StatColumn.Beds, "Beds"), (StatColumn.GamesPlayed, "Games Played")]);
@@ -77,9 +79,12 @@ internal sealed class HiveStatsSettings
         new OnixSettingCategory(module, game.Title(), "", columns.Length + 1, false);
         string sortKey = game == HiveGame.BedWars ? "sort_by" : $"{key}_sort_by";
         OnixSettingEnum sort = new(module, "Sort By", sortKey, (int)defaultSort, Entries(sortEntries));
-        Dictionary<StatColumn, OnixSettingBool> toggles = [];
+        List<(StatColumn Column, string Label, OnixSettingBool Toggle)> toggles = new(columns.Length);
         foreach ((StatColumn column, string label) in columns)
-            toggles[column] = new OnixSettingBool(module, $"Show {label}", SettingKey(game, key, column), disabledByDefault?.Contains(column) != true);
+        {
+            OnixSettingBool toggle = new(module, $"Show {label}", SettingKey(game, key, column), disabledByDefault?.Contains(column) != true);
+            toggles.Add((column, label, toggle));
+        }
         games[game] = new GameDisplaySettings(sort, toggles);
     }
 
@@ -118,8 +123,7 @@ internal sealed class HiveStatsSettings
 
 internal sealed record GameDisplaySettings(
     OnixSettingEnum SortSetting,
-    IReadOnlyDictionary<StatColumn, OnixSettingBool> Columns)
+    IReadOnlyList<(StatColumn Column, string Label, OnixSettingBool Toggle)> Columns)
 {
     public PlayerSortMode Sort => (PlayerSortMode)SortSetting.Value;
-    public bool Shows(StatColumn column) => Columns.TryGetValue(column, out OnixSettingBool? setting) && setting.Value;
 }

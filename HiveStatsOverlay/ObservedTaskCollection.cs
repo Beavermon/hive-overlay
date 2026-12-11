@@ -31,22 +31,21 @@ internal sealed class ObservedTaskCollection
         ObserveFault(task);
     }
 
-    public bool TryWaitAll(TimeSpan timeout)
+    public void WaitAll(TimeSpan timeout)
     {
         Task[] snapshot;
         lock (gate)
             snapshot = pending.ToArray();
 
         if (snapshot.Length == 0)
-            return true;
+            return;
 
         try
         {
-            return Task.WhenAll(snapshot).Wait(timeout);
+            Task.WhenAll(snapshot).Wait(timeout);
         }
         catch (AggregateException aggregate) when (aggregate.InnerExceptions.All(static ex => ex is OperationCanceledException))
         {
-            return true;
         }
     }
 

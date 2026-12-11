@@ -26,11 +26,11 @@ public sealed class HiveStatsOverlayPlugin : OnixPluginBase
 
         api ??= new HiveApiClient(Path.Combine(PluginPersistentDataPath, "stats-cache.json"), PluginEjectionCancellationToken);
         settings ??= new HiveStatsSettings(PluginDisplayModule);
-        session = new HiveSessionController(api, PluginEjectionCancellationToken);
+        session = new HiveSessionController(api, PluginEjectionCancellationToken, settings);
         settings.ExcludedUsernameChanged += session.RequestExcludedUsername;
         session.RequestExcludedUsername(settings.ExcludedUsername.ValueText);
         session.Start();
-        visual ??= new HiveStatsVisual(session, SaveManager, settings);
+        visual ??= new HiveStatsVisual(session, SaveManager, settings, PluginPersistentDataPath);
     }
 
     protected override void OnDisabled()

@@ -4,6 +4,7 @@ using OnixRuntime.Api;
 using OnixRuntime.Api.Entities;
 using OnixRuntime.Api.Events.Session;
 using OnixRuntime.Api.UI;
+using OnixRuntime.Api.Utils;
 
 namespace HiveStatsOverlay;
 
@@ -15,11 +16,13 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private readonly HiveApiClient api;
     private readonly CancellationToken pluginEjectionToken;
+    private readonly HiveStatsSettings settings;
     private readonly ObservedTaskCollection backgroundTasks = new();
     private readonly ConcurrentDictionary<string, OverlayRow> rows = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> missingPlayers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> eliminatedPlayers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, char> teamColorCodes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PlayerHeadImage> playerHeads = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource sessionCancellation;
     private DateTimeOffset nextRosterPoll = DateTimeOffset.MinValue;
     private DateTimeOffset nextTeamColorPoll = DateTimeOffset.MinValue;
@@ -41,10 +44,11 @@ internal sealed partial class HiveSessionController : IDisposable
     private string completedServer = "";
     private bool disposed;
 
-    public HiveSessionController(HiveApiClient api, CancellationToken pluginEjectionToken)
+    public HiveSessionController(HiveApiClient api, CancellationToken pluginEjectionToken, HiveStatsSettings settings)
     {
         this.api = api;
         this.pluginEjectionToken = pluginEjectionToken;
+        this.settings = settings;
         sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(pluginEjectionToken);
     }
 
@@ -53,7 +57,11 @@ internal sealed partial class HiveSessionController : IDisposable
     public string LocalUsername => Volatile.Read(ref localUsername);
 
     public IReadOnlyList<OverlayRow> Snapshot() => rows.Values
-        .Select(row => row with { TeamColorCode = teamColorCodes.TryGetValue(row.Username, out char code) ? code : null })
+        .Select(row => row with
+        {
+            TeamColorCode = teamColorCodes.TryGetValue(row.Username, out char code) ? code : null,
+            PlayerHead = playerHeads.TryGetValue(row.Username, out PlayerHeadImage? head) ? head : null
+        })
         .ToArray();
 
     public void Start()
@@ -62,9 +70,9 @@ internal sealed partial class HiveSessionController : IDisposable
         Onix.Events.Session.SessionJoined += OnSessionJoined;
         Onix.Events.Session.SessionLeft += OnSessionLeft;
         Onix.Events.Session.DimensionChanged += OnDimensionChanged;
-        Onix.Events.Session.Title.Title += OnTitleChanged;
-        Onix.Events.Session.Title.Subtitle += OnSubtitleChanged;
-        Onix.Events.Session.Title.ActionBar += OnActionBarChanged;
+        Onix.Events.Session.Title.Title += OnTitleMessage;
+        Onix.Events.Session.Title.Subtitle += OnTitleMessage;
+        Onix.Events.Session.Title.ActionBar += OnTitleMessage;
         Onix.Events.Session.Chat.CommandResponse += OnCommandResponse;
         Onix.Events.Session.Chat.Receive += OnChatReceive;
         Onix.Events.Session.Chat.SendCommand += OnSendCommand;
@@ -83,7 +91,7 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private void OnSessionLeft()
     {
-        CancelSessionWork();
+        sessionCancellation.Cancel();
         ClearRoster();
         gameCode = "";
         Volatile.Write(ref currentGame, (int)HiveGame.Unknown);
@@ -256,38 +264,103 @@ internal sealed partial class HiveSessionController : IDisposable
         if (Onix.World is not { } world)
             return;
 
+        bool showHeads = settings.ShowPlayerHeads.Value;
+        HashSet<string>? seenPlayers = showHeads ? new(StringComparer.OrdinalIgnoreCase) : null;
+        if (!showHeads)
+            playerHeads.Clear();
         try
         {
             foreach (var connectedPlayer in world.ServerConnectedPlayers)
             {
                 string username = CleanUsername(connectedPlayer.Username);
-                Player? player = connectedPlayer.ClientPlayer;
-                if (player is null)
+                if (username.Length == 0)
                     continue;
 
-                string nametag = player.Nametag ?? "";
-                string nametagName = CleanUsername(nametag);
-                char? code = ExtractTeamColorCode(nametag);
-                if (code.HasValue)
+                seenPlayers?.Add(username);
+                try
                 {
-                    if (username.Length != 0)
+                    if (showHeads)
+                    {
+                        PlayerSkin skin = connectedPlayer.Skin;
+                        string skinId = skin.Id;
+                        if ((!playerHeads.TryGetValue(username, out PlayerHeadImage? existingHead) ||
+                             !existingHead.SkinId.Equals(skinId, StringComparison.Ordinal)) &&
+                            CropPlayerHead(skin.SkinImage, skinId) is { } newHead)
+                            playerHeads[username] = newHead;
+                    }
+
+                    Player? player = connectedPlayer.ClientPlayer;
+                    if (player is null)
+                        continue;
+
+                    string nametag = player.Nametag ?? "";
+                    string nametagName = CleanUsername(nametag);
+                    char? code = ExtractTeamColorCode(nametag);
+                    if (code.HasValue)
+                    {
                         teamColorCodes[username] = code.Value;
-                    if (nametagName.Length != 0)
-                        teamColorCodes[nametagName] = code.Value;
-                }
-                else
-                {
-                    if (username.Length != 0)
+                        if (nametagName.Length != 0)
+                            teamColorCodes[nametagName] = code.Value;
+                    }
+                    else
+                    {
                         teamColorCodes.TryRemove(username, out _);
-                    if (nametagName.Length != 0)
-                        teamColorCodes.TryRemove(nametagName, out _);
+                        if (nametagName.Length != 0)
+                            teamColorCodes.TryRemove(nametagName, out _);
+                    }
                 }
+                catch (Exception)
+                {
+                }
+            }
+
+            if (seenPlayers is not null)
+            {
+                foreach (string username in playerHeads.Keys)
+                    if (!seenPlayers.Contains(username))
+                        playerHeads.TryRemove(username, out _);
             }
         }
         catch (Exception)
         {
-            // World player enumeration is trust-gated by Onix. Keep the overlay usable without it.
         }
+    }
+
+    internal static PlayerHeadImage? CropPlayerHead(RawImageData image, string skinId)
+    {
+        int width = image.Width;
+        int height = image.Height;
+        if (width < 64 || width > 512 || (width & (width - 1)) != 0 ||
+            (height != width && height != width / 2))
+            return null;
+
+        byte[] source = image.Data;
+        if (source.Length < width * height * 4)
+            return null;
+
+        int sourceScale = width / 64;
+        const int headResolution = 16;
+        byte[] pixels = new byte[headResolution * headResolution * 4];
+        for (int y = 0; y < headResolution; y++)
+        {
+            for (int x = 0; x < headResolution; x++)
+            {
+                int skinX = 8 * sourceScale + x * (8 * sourceScale) / headResolution;
+                int skinY = 8 * sourceScale + y * (8 * sourceScale) / headResolution;
+                int baseIndex = (skinY * width + skinX) * 4;
+                int overlayIndex = baseIndex + 32 * sourceScale * 4;
+                int targetIndex = (y * headResolution + x) * 4;
+
+                int overlayAlpha = source[overlayIndex + 3];
+                int inverseAlpha = 255 - overlayAlpha;
+                pixels[targetIndex] = (byte)((source[overlayIndex] * overlayAlpha + source[baseIndex] * inverseAlpha + 127) / 255);
+                pixels[targetIndex + 1] = (byte)((source[overlayIndex + 1] * overlayAlpha + source[baseIndex + 1] * inverseAlpha + 127) / 255);
+                pixels[targetIndex + 2] = (byte)((source[overlayIndex + 2] * overlayAlpha + source[baseIndex + 2] * inverseAlpha + 127) / 255);
+                pixels[targetIndex + 3] = (byte)(overlayAlpha + (source[baseIndex + 3] * inverseAlpha + 127) / 255);
+            }
+        }
+
+        return new PlayerHeadImage(skinId, pixels);
     }
 
     private static char? ExtractTeamColorCode(string nametag)
@@ -390,27 +463,11 @@ internal sealed partial class HiveSessionController : IDisposable
     private static bool IsConnectionStatusMessage(string value) =>
         StripFormatting(value).Contains("You are connected to", StringComparison.OrdinalIgnoreCase);
 
-    private bool OnTitleChanged(string title)
+    private bool OnTitleMessage(string text)
     {
-        ObserveMatchStartSignal(title);
-        ObserveRosterRemovalSignal(title);
-        ObserveMatchEndSignal(title);
-        return false;
-    }
-
-    private bool OnSubtitleChanged(string subtitle)
-    {
-        ObserveMatchStartSignal(subtitle);
-        ObserveRosterRemovalSignal(subtitle);
-        ObserveMatchEndSignal(subtitle);
-        return false;
-    }
-
-    private bool OnActionBarChanged(string actionBar)
-    {
-        ObserveMatchStartSignal(actionBar);
-        ObserveRosterRemovalSignal(actionBar);
-        ObserveMatchEndSignal(actionBar);
+        ObserveMatchStartSignal(text);
+        ObserveRosterRemovalSignal(text);
+        ObserveMatchEndSignal(text);
         return false;
     }
 
@@ -483,16 +540,11 @@ internal sealed partial class HiveSessionController : IDisposable
         return true;
     }
 
-    private void ScheduleConnectionProbe()
-    {
-        connectionPollingEnabled = true;
-    }
-
     private void BeginNextGameDetection()
     {
         waitingForNextGame = false;
         completedServer = "";
-        ScheduleConnectionProbe();
+        connectionPollingEnabled = true;
     }
 
     private void UpdateMatchStartFromPlayer()
@@ -630,11 +682,6 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private static string StripFormatting(string value) => FormattingRegex().Replace(value, "");
 
-    private void CancelSessionWork()
-    {
-        sessionCancellation.Cancel();
-    }
-
     private void ReplaceSessionCancellation()
     {
         sessionCancellation.Cancel();
@@ -648,6 +695,7 @@ internal sealed partial class HiveSessionController : IDisposable
         missingPlayers.Clear();
         eliminatedPlayers.Clear();
         teamColorCodes.Clear();
+        playerHeads.Clear();
     }
 
     public void RequestExcludedUsername(string username)
@@ -680,14 +728,14 @@ internal sealed partial class HiveSessionController : IDisposable
         Onix.Events.Session.SessionJoined -= OnSessionJoined;
         Onix.Events.Session.SessionLeft -= OnSessionLeft;
         Onix.Events.Session.DimensionChanged -= OnDimensionChanged;
-        Onix.Events.Session.Title.Title -= OnTitleChanged;
-        Onix.Events.Session.Title.Subtitle -= OnSubtitleChanged;
-        Onix.Events.Session.Title.ActionBar -= OnActionBarChanged;
+        Onix.Events.Session.Title.Title -= OnTitleMessage;
+        Onix.Events.Session.Title.Subtitle -= OnTitleMessage;
+        Onix.Events.Session.Title.ActionBar -= OnTitleMessage;
         Onix.Events.Session.Chat.CommandResponse -= OnCommandResponse;
         Onix.Events.Session.Chat.Receive -= OnChatReceive;
         Onix.Events.Session.Chat.SendCommand -= OnSendCommand;
-        CancelSessionWork();
-        backgroundTasks.TryWaitAll(TimeSpan.FromSeconds(5));
+        sessionCancellation.Cancel();
+        backgroundTasks.WaitAll(TimeSpan.FromSeconds(5));
         sessionCancellation.Dispose();
     }
 

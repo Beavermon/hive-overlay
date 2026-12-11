@@ -1,18 +1,26 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using OnixRuntime.Api;
 using OnixRuntime.Api.Maths;
 using OnixRuntime.Api.OnixClient;
 using OnixRuntime.Api.Rendering;
+using OnixRuntime.Api.Utils;
 
 namespace HiveStatsOverlay;
 
 internal sealed class HiveStatsVisual : IDisposable
 {
-    private const float CellPadding = 2f;
+    private const float CellPadding = 1.25f;
+    private const float PlayerRowPadding = 0.75f;
     private const float TextScale = 0.75f;
     private const float TitleTextScale = 0.9f;
     private const float BaseScale = 1.5f;
-    private const float TitleInset = 2f;
     private const float TitleGap = 3f;
+    private const float PlayerHeadSize = 9f;
+    private const float PlayerHeadGap = 1.25f;
+    private const float PlayerHeadBorderGap = 0.6f;
+    private const int SkinFacePixels = 8;
 
     private static readonly ColorF Text = new(255, 255, 255, 255);
     private static readonly ColorF Gray = new(160, 160, 160, 255);
@@ -24,6 +32,8 @@ internal sealed class HiveStatsVisual : IDisposable
     private static readonly ColorF Aqua = new(77, 208, 225, 255);
     private static readonly ColorF Yellow = new(255, 213, 79, 255);
     private static readonly ColorF LightGray = new(192, 192, 192, 255);
+    private static readonly ColorF TextShadow = new(0, 0, 0, 210);
+    private static readonly ColorF HeadShadow = new(0, 0, 0, 230);
     private static readonly IReadOnlyDictionary<char, ColorF> TeamColors = new Dictionary<char, ColorF>
     {
         ['0'] = new(0, 0, 0, 255), ['1'] = new(0, 0, 170, 255), ['2'] = new(0, 170, 0, 255),
@@ -50,12 +60,17 @@ internal sealed class HiveStatsVisual : IDisposable
     private readonly OnixRuntime.Plugin.OnixPluginSaveManager saveManager;
     private readonly OnixModuleVisual module;
     private readonly HiveStatsSettings settings;
+    private readonly string playerHeadTextureDirectory;
+    private readonly Dictionary<string, UploadedPlayerHead> uploadedPlayerHeads = new(StringComparer.OrdinalIgnoreCase);
+    private TexturePath? steveSkin;
+    private long retrySteveHeadAt = long.MinValue;
 
-    public HiveStatsVisual(HiveSessionController session, OnixRuntime.Plugin.OnixPluginSaveManager saveManager, HiveStatsSettings settings)
+    public HiveStatsVisual(HiveSessionController session, OnixRuntime.Plugin.OnixPluginSaveManager saveManager, HiveStatsSettings settings, string pluginPersistentDataPath)
     {
         this.session = session;
         this.saveManager = saveManager;
         this.settings = settings;
+        playerHeadTextureDirectory = Path.Combine(pluginPersistentDataPath, "player-heads");
         module = new OnixModuleVisual(
             "Hive Stats Overlay",
             "Displays Hive stats of players in your game",
@@ -85,57 +100,113 @@ internal sealed class HiveStatsVisual : IDisposable
             game = HiveGame.BedWars;
         float scale = settings.UiScale.Value * BaseScale;
         IReadOnlyList<OverlayRow> rows = SortRows(renderDummy ? DummyRows : session.Snapshot(), game);
+        bool showHeads = settings.ShowPlayerHeads.Value;
+        if (showHeads || uploadedPlayerHeads.Count > 0)
+            PreparePlayerHeadTextures(gfx, showHeads ? rows : []);
+        TexturePath? dummySkin = renderDummy && showHeads ? steveSkin ??= LoadSteveHead() : null;
         List<TableColumn> columns = GetColumns(game);
-        FitColumns(gfx, columns, rows, scale);
-        int rowsPerPane = rows.Count;
-        float paneWidth = columns.Sum(column => ScaledColumnWidth(column, scale, settings.TableWidth.Value));
-        float tableWidth = paneWidth;
         float tableTextHeight = gfx.MeasureText("Ag", TextScale * scale).Y;
+        float lineWidth = Math.Max(scale, 1f);
         float tableHeightScale = settings.TableHeight.Value;
-        float verticalPadding = CellPadding * scale * Math.Min(tableHeightScale, 1f);
-        float contentHeight = tableTextHeight * Math.Max(tableHeightScale, 1f);
-        float headerHeight = contentHeight + verticalPadding * 2;
-        float rowHeight = contentHeight + verticalPadding * 2;
+        float paddingScale = scale * Math.Min(tableHeightScale, 1f);
+        float textHeight = tableTextHeight * Math.Max(tableHeightScale, 1f);
+        float headerHeight = textHeight + CellPadding * paddingScale * 2 + lineWidth;
+        float rowContentHeight = Math.Max(textHeight, showHeads ? PlayerHeadSize * scale : 0f);
+        float rowHeight = rowContentHeight + PlayerRowPadding * paddingScale * 2 + lineWidth;
+        float headInset = showHeads ? PlayerHeadBorderGap * scale : scale;
+        float headSize = 0f;
+        float rawWidth = Onix.Gui.RawScreenSize.X;
+        float renderWidth = gfx.Width;
+        float pixelsPerUnit = rawWidth > 0f && renderWidth > 0f ? rawWidth / renderWidth : 1f;
+        if (showHeads)
+        {
+            float desiredHeadPixels = (rowHeight - lineWidth - headInset * 2) * pixelsPerUnit;
+            lineWidth = Math.Max(1f, MathF.Round(lineWidth * pixelsPerUnit)) / pixelsPerUnit;
+            headInset = Math.Max(1f, MathF.Round(headInset * pixelsPerUnit)) / pixelsPerUnit;
+            float minimumHeadPixels = (tableTextHeight - headInset * 2) * pixelsPerUnit;
+            float faceScale = Math.Max(1f, Math.Max(
+                MathF.Round(desiredHeadPixels / SkinFacePixels),
+                MathF.Ceiling(minimumHeadPixels / SkinFacePixels)));
+            headSize = faceScale * SkinFacePixels / pixelsPerUnit;
+            headInset += 2f / pixelsPerUnit;
+            rowHeight = headSize + headInset * 2 + lineWidth;
+            headerHeight = MathF.Round(headerHeight * pixelsPerUnit) / pixelsPerUnit;
+        }
+        float nameOffset = showHeads ? headInset + headSize + PlayerHeadGap * scale : 0f;
         string gameTitle = game.Title();
+        const string modeTitle = "all-time stats";
         float titleScale = TitleTextScale * scale;
         Vec2 titleSize = gfx.MeasureText(gameTitle, titleScale);
-        float titleHeight = titleSize.Y * Math.Max(tableHeightScale, 1f);
-        float height = titleHeight + headerHeight + rowsPerPane * rowHeight;
+        Vec2 modeSize = gfx.MeasureText(modeTitle, titleScale);
+        float titleWidth = titleSize.X + TitleGap * scale + modeSize.X;
+        float titleHeight = Math.Max(titleSize.Y, modeSize.Y) * Math.Max(tableHeightScale, 1f)
+            + 2 * CellPadding * paddingScale + lineWidth;
+        float headShadowOffset = Math.Max(1f, MathF.Round(0.65f * scale * pixelsPerUnit)) / pixelsPerUnit;
+        float textShadowOffset = settings.TextShadow.Value ? headShadowOffset : 0f;
+        float[] columnEdges = MeasureColumnEdges(gfx, columns, rows, scale, lineWidth, nameOffset, textShadowOffset);
+        float extraWidth = titleWidth + 2 * (CellPadding * scale + lineWidth) - (columnEdges[^1] + lineWidth);
+        if (extraWidth > 0f)
+            for (int index = 1; index < columnEdges.Length; index++)
+                columnEdges[index] += extraWidth;
+        float tableWidth = columnEdges[^1] + lineWidth;
+        float height = titleHeight + headerHeight + rows.Count * rowHeight + lineWidth;
         visual.Size = new Vec2(tableWidth, height);
 
         Rect area = visual.Area;
         ColorF background = new(15, 15, 15, Alpha(settings.BackgroundOpacity.Value));
         ColorF grid = new(79, 79, 89, Alpha(settings.BorderOpacity.Value));
-        gfx.FillRoundedRectangle(area, background, settings.Rounding.Value * scale);
+        float rounding = settings.Rounding.Value * scale;
+        gfx.FillRoundedRectangle(area, background, rounding);
 
         float titleY = area.Y + (titleHeight - titleSize.Y) / 2;
-        float titleX = area.X + TitleInset * scale;
-        gfx.RenderText(new Vec2(titleX, titleY), Gold, gameTitle, titleScale);
-        const string modeTitle = "all-time stats";
-        gfx.RenderText(new Vec2(titleX + titleSize.X + TitleGap * scale, titleY), LightGray, modeTitle, titleScale);
+        float titleX = area.X + (tableWidth - titleWidth) / 2;
         float tableLeft = area.X;
         float tableTop = area.Y + titleHeight;
-        DrawBorder(gfx, tableLeft, area.Y, tableLeft + tableWidth, tableTop, scale, grid);
-        DrawPane(gfx, columns, rows, tableLeft, tableTop, paneWidth, rowsPerPane, headerHeight, rowHeight, tableTextHeight, scale, grid);
+        if (showHeads)
+        {
+            tableLeft = MathF.Round(tableLeft * pixelsPerUnit) / pixelsPerUnit;
+            tableTop = MathF.Round(tableTop * pixelsPerUnit) / pixelsPerUnit;
+        }
+        FontShadowType previousShadow = gfx.FontShadowType;
+        gfx.FontShadowType = FontShadowType.NoShadow;
+        try
+        {
+            DrawShadowedText(gfx, titleX, titleY, Gold, gameTitle, titleScale, textShadowOffset);
+            DrawShadowedText(gfx, titleX + titleSize.X + TitleGap * scale, area.Y + (titleHeight - modeSize.Y) / 2,
+                LightGray, modeTitle, titleScale, textShadowOffset);
+            DrawBorder(gfx, tableLeft, area.Y, tableLeft + tableWidth, tableTop, scale, grid);
+            DrawPane(gfx, columns, columnEdges, rows, tableLeft, tableTop, headerHeight, rowHeight,
+                scale, lineWidth, headInset, headSize, nameOffset, grid, dummySkin,
+                textShadowOffset, headShadowOffset);
+        }
+        finally
+        {
+            gfx.FontShadowType = previousShadow;
+        }
     }
 
     private void DrawPane(
         RendererCommon2D gfx,
         IReadOnlyList<TableColumn> columns,
+        float[] columnEdges,
         IReadOnlyList<OverlayRow> rows,
         float left,
         float top,
-        float width,
-        int rowCount,
         float headerHeight,
         float rowHeight,
-        float textHeight,
         float scale,
-        ColorF grid
+        float lineWidth,
+        float headInset,
+        float headSize,
+        float nameOffset,
+        ColorF grid,
+        TexturePath? dummySkin,
+        float textShadowOffset,
+        float headShadowOffset
     )
     {
-        float right = left + width;
-        float bottom = top + headerHeight + rowCount * rowHeight;
+        float right = left + columnEdges[^1] + lineWidth;
+        float bottom = top + headerHeight + rows.Count * rowHeight + lineWidth;
         float backgroundOpacity = settings.BackgroundOpacity.Value;
         ColorF header = new(48, 48, 51, Alpha(backgroundOpacity));
         ColorF alternateRow = new(35, 35, 37, Alpha(backgroundOpacity * 235f / 255f));
@@ -151,12 +222,14 @@ internal sealed class HiveStatsVisual : IDisposable
             }
         }
 
-        DrawGrid(gfx, columns, left, top, right, bottom, rowCount, headerHeight, rowHeight, scale, grid, settings.TableWidth.Value);
-        DrawColumns(gfx, columns, left, top + (headerHeight - textHeight) / 2, scale, null, settings.TableWidth.Value);
+        DrawGrid(gfx, columnEdges, left, top, right, bottom, rows.Count, headerHeight, rowHeight, lineWidth, grid);
+        DrawColumns(gfx, columns, columnEdges, left, top, headerHeight, scale,
+            lineWidth, headInset, headSize, nameOffset, textShadowOffset, headShadowOffset, null);
         for (int index = 0; index < rows.Count; index++)
         {
-            float y = top + headerHeight + index * rowHeight + (rowHeight - textHeight) / 2;
-            DrawColumns(gfx, columns, left, y, scale, rows[index], settings.TableWidth.Value);
+            float rowTop = top + headerHeight + index * rowHeight;
+            DrawColumns(gfx, columns, columnEdges, left, rowTop, rowHeight, scale,
+                lineWidth, headInset, headSize, nameOffset, textShadowOffset, headShadowOffset, rows[index], dummySkin);
         }
     }
 
@@ -164,86 +237,152 @@ internal sealed class HiveStatsVisual : IDisposable
     {
         List<TableColumn> columns = [new("Player", StatColumn.Player)];
         GameDisplaySettings display = settings.ForGame(game);
-        foreach (StatColumn column in ColumnsFor(game))
+        foreach (var (column, label, toggle) in display.Columns)
         {
-            if (display.Shows(column))
-                columns.Add(new(HeaderFor(column, game), column));
+            if (!toggle.Value)
+                continue;
+
+            string header = column switch
+            {
+                StatColumn.GamesPlayed => "Games",
+                StatColumn.MurdererEliminations => "Murder Elims",
+                _ => label
+            };
+            columns.Add(new(header, column));
         }
         return columns;
     }
 
-    private static StatColumn[] ColumnsFor(HiveGame game) => game switch
+    private float[] MeasureColumnEdges(RendererCommon2D gfx, IReadOnlyList<TableColumn> columns,
+        IReadOnlyList<OverlayRow> rows, float scale, float lineWidth, float nameOffset, float textShadowOffset)
     {
-        HiveGame.BedWars => [StatColumn.Fkdr, StatColumn.Kdr, StatColumn.WinRate, StatColumn.Level, StatColumn.Beds, StatColumn.GamesPlayed],
-        HiveGame.SkyWars => [StatColumn.Wins, StatColumn.Losses, StatColumn.WinRate, StatColumn.GamesPlayed, StatColumn.Level, StatColumn.Kdr, StatColumn.Fkdr],
-        HiveGame.MurderMystery => [StatColumn.Wins, StatColumn.Losses, StatColumn.WinRate, StatColumn.GamesPlayed, StatColumn.Level, StatColumn.Murders, StatColumn.Deaths, StatColumn.Edr, StatColumn.CoinsPerGame, StatColumn.Coins, StatColumn.MurdererEliminations],
-        HiveGame.HideAndSeek => [StatColumn.Wins, StatColumn.Losses, StatColumn.WinRate, StatColumn.GamesPlayed, StatColumn.Level, StatColumn.HiderKills],
-        HiveGame.SurvivalGames => [StatColumn.Wins, StatColumn.Losses, StatColumn.WinRate, StatColumn.GamesPlayed, StatColumn.Level, StatColumn.Kdr],
-        HiveGame.Bridge => [StatColumn.Wins, StatColumn.Losses, StatColumn.WinRate, StatColumn.GamesPlayed, StatColumn.Level, StatColumn.Kdr, StatColumn.Goals],
-        HiveGame.CaptureTheFlag => [StatColumn.Wins, StatColumn.Losses, StatColumn.WinRate, StatColumn.GamesPlayed, StatColumn.Level, StatColumn.Kdr, StatColumn.FlagsCaptured],
-        _ => []
-    };
-
-    private static string HeaderFor(StatColumn column, HiveGame game) => column switch
-    {
-        StatColumn.Wins => "Wins",
-        StatColumn.Losses => "Losses",
-        StatColumn.WinRate => "Winrate",
-        StatColumn.GamesPlayed => "Games",
-        StatColumn.Kdr => game == HiveGame.BedWars ? "KD" : "KDR",
-        StatColumn.Fkdr => "FKDR",
-        StatColumn.Level => "Level",
-        StatColumn.Beds => "Beds",
-        StatColumn.Murders => "Murders",
-        StatColumn.Deaths => "Deaths",
-        StatColumn.Edr => "EDR",
-        StatColumn.CoinsPerGame => "CPG",
-        StatColumn.Coins => "Coins",
-        StatColumn.MurdererEliminations => "Murder Elims",
-        StatColumn.HiderKills => "Hiders Killed",
-        StatColumn.Goals => "Goals",
-        StatColumn.FlagsCaptured => "Flags",
-        _ => "Player"
-    };
-
-    private void FitColumns(RendererCommon2D gfx, IReadOnlyList<TableColumn> columns, IReadOnlyList<OverlayRow> rows, float scale)
-    {
+        float[] edges = new float[columns.Count + 1];
         float textScale = TextScale * scale;
-        foreach (TableColumn column in columns)
+        float padding = Math.Max(CellPadding * scale * settings.TableWidth.Value, textShadowOffset);
+        for (int i = 0; i < columns.Count; i++)
         {
+            TableColumn column = columns[i];
             float contentWidth = gfx.MeasureText(column.Header, textScale).X;
+            bool isPlayerColumn = column.Kind == StatColumn.Player;
             foreach (OverlayRow row in rows)
-                contentWidth = Math.Max(contentWidth, gfx.MeasureText(GetValue(column.Kind, row), textScale).X);
-            column.TextWidth = contentWidth / scale;
+            {
+                float rowWidth = gfx.MeasureText(GetValue(column.Kind, row), textScale).X;
+                if (isPlayerColumn)
+                    rowWidth += nameOffset;
+                contentWidth = Math.Max(contentWidth, rowWidth);
+            }
+            edges[i + 1] = edges[i] + lineWidth + contentWidth + padding * 2;
         }
+        return edges;
     }
 
-    private void DrawColumns(RendererCommon2D gfx, IReadOnlyList<TableColumn> columns, float left, float y, float scale, OverlayRow? row, float widthScale)
+    private void DrawColumns(RendererCommon2D gfx, IReadOnlyList<TableColumn> columns, float[] columnEdges,
+        float left, float rowTop, float rowHeight, float scale, float lineWidth,
+        float headInset, float headSize, float nameOffset, float textShadowOffset, float headShadowOffset,
+        OverlayRow? row, TexturePath? dummySkin = null)
     {
-        float x = left;
+        float interiorTop = rowTop + lineWidth;
         for (int index = 0; index < columns.Count; index++)
         {
             TableColumn column = columns[index];
             string value = row is null ? column.Header : GetValue(column.Kind, row);
             ColorF color = row is null ? Text : GetColor(column.Kind, row);
-            float textWidth = gfx.MeasureText(value, TextScale * scale).X;
-            float lineWidth = Math.Max(scale, 1f);
-            float cellWidth = ScaledColumnWidth(column, scale, widthScale);
-            float cellTextLeft = x + lineWidth;
-            float cellTextRight = x + cellWidth - (index == columns.Count - 1 ? lineWidth : 0f);
-            float textX = cellTextLeft + (cellTextRight - cellTextLeft - textWidth) / 2;
-            Draw(gfx, textX, y, value, color, scale);
-            x += cellWidth;
+            Vec2 textSize = gfx.MeasureText(value, TextScale * scale);
+            float cellTextLeft = left + columnEdges[index] + lineWidth;
+            float cellTextRight = left + columnEdges[index + 1];
+            bool isPlayerColumn = column.Kind == StatColumn.Player;
+            float textLeft = cellTextLeft + (isPlayerColumn && row is not null ? nameOffset : 0f);
+            float textX = textLeft + (cellTextRight - textLeft - textSize.X) / 2;
+            float y = interiorTop + (rowHeight - lineWidth - textSize.Y) / 2;
+            if (headSize > 0f && row is not null && isPlayerColumn)
+            {
+                float headX = cellTextLeft + headInset;
+                float headY = interiorTop + headInset;
+                Rect headArea = new(headX, headY, headX + headSize, headY + headSize);
+                if (dummySkin is not null)
+                    DrawShadowedHead(gfx, headArea, dummySkin, headShadowOffset);
+                else if (row.PlayerHead is not null && uploadedPlayerHeads.TryGetValue(row.Username, out UploadedPlayerHead? head))
+                    DrawShadowedHead(gfx, headArea, head.Path, headShadowOffset);
+            }
+            DrawShadowedText(gfx, textX, y, color, value, TextScale * scale, textShadowOffset);
         }
     }
 
-    private static float ScaledColumnWidth(TableColumn column, float scale, float widthScale)
+    private static void DrawShadowedText(RendererCommon2D gfx, float x, float y, ColorF color, string text,
+        float scale, float offset)
     {
-        float contentWidth = column.TextWidth * scale;
-        float padding = CellPadding * scale;
-        return widthScale < 1f
-            ? contentWidth + padding * 2 * widthScale
-            : (contentWidth + padding * 2) * widthScale;
+        if (offset > 0f)
+            gfx.RenderText(new Vec2(x + offset, y + offset), TextShadow, text, scale);
+        gfx.RenderText(new Vec2(x, y), color, text, scale);
+    }
+
+    private static void DrawShadowedHead(RendererCommon2D gfx, Rect area, TexturePath texture, float offset)
+    {
+        gfx.RenderTexture(OffsetShadow(area, offset), texture, HeadShadow);
+        gfx.RenderTexture(area, texture, 1f);
+    }
+
+    private static Rect OffsetShadow(Rect area, float offset) =>
+        new(area.X + offset, area.Y + offset, area.BottomRight.X + offset, area.BottomRight.Y + offset);
+
+    private TexturePath? LoadSteveHead()
+    {
+        long now = Environment.TickCount64;
+        if (now < retrySteveHeadAt)
+            return null;
+        retrySteveHeadAt = now + 5000;
+
+        try
+        {
+            using TexturePath skinPath = TexturePath.Game("textures/entity/steve");
+            byte[]? skin = Onix.Game.PackManager?.LoadContentOrNull(skinPath, [".png"]);
+            if (skin is null || HiveSessionController.CropPlayerHead(new RawImageData(skin), "steve") is not { } head)
+                return null;
+
+            TexturePath path = SaveHeadTexture("dummy-steve", head);
+            retrySteveHeadAt = long.MinValue;
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    private TexturePath SaveHeadTexture(string textureName, PlayerHeadImage head)
+    {
+        Directory.CreateDirectory(playerHeadTextureDirectory);
+        string imagePath = Path.Combine(playerHeadTextureDirectory, $"{textureName}.png");
+        new RawImageData(head.Pixels, 16, 16).SavePng(imagePath);
+        return TexturePath.PersistentData($"player-heads/{textureName}.png");
+    }
+
+    private void PreparePlayerHeadTextures(RendererCommon2D gfx, IReadOnlyList<OverlayRow> rows)
+    {
+        HashSet<string> activeNames = new(StringComparer.OrdinalIgnoreCase);
+        foreach (OverlayRow row in rows)
+        {
+            if (row.PlayerHead is not { } playerHead)
+                continue;
+
+            activeNames.Add(row.Username);
+            if (uploadedPlayerHeads.TryGetValue(row.Username, out UploadedPlayerHead? existing) &&
+                existing.SkinId.Equals(playerHead.SkinId, StringComparison.Ordinal))
+                continue;
+
+            if (existing is not null)
+                gfx.UnloadTexture(existing.Path);
+
+            string textureName = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(row.Username.ToLowerInvariant())));
+            TexturePath path = SaveHeadTexture(textureName, playerHead);
+            uploadedPlayerHeads[row.Username] = new UploadedPlayerHead(playerHead.SkinId, path);
+        }
+
+        foreach (string username in uploadedPlayerHeads.Keys.Where(name => !activeNames.Contains(name)).ToArray())
+        {
+            gfx.UnloadTexture(uploadedPlayerHeads[username].Path);
+            uploadedPlayerHeads.Remove(username);
+        }
     }
 
     private string GetValue(StatColumn kind, OverlayRow row) => kind switch
@@ -315,18 +454,14 @@ internal sealed class HiveStatsVisual : IDisposable
             PlayerSortMode.HiderKills => ordered.ThenByDescending(row => row.Stats.HiderKills),
             PlayerSortMode.Goals => ordered.ThenByDescending(row => row.Stats.Goals),
             PlayerSortMode.FlagsCaptured => ordered.ThenByDescending(row => row.Stats.FlagsCaptured),
-            PlayerSortMode.Name => ordered.ThenBy(row => row.Username, StringComparer.OrdinalIgnoreCase),
             _ => ordered
         };
         return ordered.ThenBy(row => row.Username, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private static void Draw(RendererCommon2D gfx, float x, float y, string value, ColorF color, float scale) =>
-        gfx.RenderText(new Vec2(x, y), color, value, TextScale * scale);
-
     private static void DrawGrid(
         RendererCommon2D gfx,
-        IReadOnlyList<TableColumn> columns,
+        float[] columnEdges,
         float left,
         float top,
         float right,
@@ -334,18 +469,13 @@ internal sealed class HiveStatsVisual : IDisposable
         int rowCount,
         float headerHeight,
         float rowHeight,
-        float scale,
-        ColorF grid,
-        float widthScale
+        float lineWidth,
+        ColorF grid
     )
     {
-        float lineWidth = Math.Max(scale, 1f);
-        float x = left;
-        gfx.FillRectangle(new Rect(x, top, x + lineWidth, bottom), grid);
-        for (int index = 0; index < columns.Count; index++)
+        foreach (float edge in columnEdges)
         {
-            x += ScaledColumnWidth(columns[index], scale, widthScale);
-            float lineX = index == columns.Count - 1 ? right - lineWidth : x;
+            float lineX = left + edge;
             gfx.FillRectangle(new Rect(lineX, top, lineX + lineWidth, bottom), grid);
         }
 
@@ -405,11 +535,10 @@ internal sealed class HiveStatsVisual : IDisposable
     private string StatusText(PlayerStatsStatus status) => status switch
     {
         PlayerStatsStatus.Loading => "...",
-        PlayerStatsStatus.NoData => "n/a",
+        PlayerStatsStatus.NoData or PlayerStatsStatus.Nicked => "n/a",
         PlayerStatsStatus.RateLimited => "429",
         PlayerStatsStatus.Unauthorized => "401",
         PlayerStatsStatus.InvalidResponse => "ERR",
-        PlayerStatsStatus.Nicked => "n/a",
         _ => "OFF"
     };
 
@@ -472,12 +601,14 @@ internal sealed class HiveStatsVisual : IDisposable
         module.Render -= Render;
         saveManager.UntrackModule(module);
         module.Dispose();
+        steveSkin?.Dispose();
     }
 
     private sealed class TableColumn(string header, StatColumn kind)
     {
         public string Header { get; } = header;
         public StatColumn Kind { get; } = kind;
-        public float TextWidth { get; set; }
     }
+
+    private sealed record UploadedPlayerHead(string SkinId, TexturePath Path);
 }
