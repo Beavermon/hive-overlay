@@ -110,12 +110,17 @@ internal sealed class HiveStatsVisual : IDisposable
     private void Render(RendererCommon2D gfx, float _)
     {
         HiveSessionController? activeSession = Volatile.Read(ref session);
+        if (activeSession is null)
+            return;
+
         bool renderDummy = settings.RenderDummyTable.Value;
         InputKey.Type pressed = pressedViewKey;
         bool isVisible = settings.HoldToShow.Value
             ? pressed != InputKey.None.Value && settings.ViewOverlayKey.Value == pressed
             : overlayVisible;
-        if (activeSession is null || !isVisible || (!renderDummy && !activeSession.IsInMatch))
+        bool renderTable = isVisible && (renderDummy || activeSession.IsInMatch);
+        var joinBanner = settings.EnableNotification.Value ? activeSession.GetActivePlayerNotice() : null;
+        if (!renderTable && joinBanner is null)
             return;
 
         using var hudTransform = gfx.PushTransformation(TransformationMatrix.Identity(), multiplyPrevious: false);
@@ -123,11 +128,28 @@ internal sealed class HiveStatsVisual : IDisposable
         HiveGame game = activeSession.CurrentGame;
         if (game == HiveGame.Unknown)
             game = HiveGame.BedWars;
+        IReadOnlyList<OverlayRow> rows = renderTable
+            ? SortRows(renderDummy ? DummyRows : activeSession.Snapshot(), game, activeSession.LocalUsername)
+            : [];
+        bool showHeads = renderTable && settings.ShowPlayerHeads.Value;
+        string? bannerPlayer = joinBanner?.Notice.Username;
+        PlayerHeadImage? bannerHead = bannerPlayer is null ? null : activeSession.GetPlayerHead(bannerPlayer);
+        if (showHeads || bannerPlayer is not null || uploadedPlayerHeads.Count > 0)
+            PreparePlayerHeadTextures(gfx, showHeads ? rows : [], bannerPlayer, bannerHead);
+        if (renderTable)
+            RenderTable(gfx, game, rows, renderDummy, showHeads);
+        if (joinBanner is { } banner)
+        {
+            TexturePath? head = uploadedPlayerHeads.TryGetValue(banner.Notice.Username, out UploadedPlayerHead? uploaded)
+                ? uploaded.Path
+                : steveSkin ??= LoadSteveHead();
+            DrawJoinBanner(gfx, banner.Notice.Message, head, banner.Visibility);
+        }
+    }
+
+    private void RenderTable(RendererCommon2D gfx, HiveGame game, IReadOnlyList<OverlayRow> rows, bool renderDummy, bool showHeads)
+    {
         float scale = settings.UiScale.Value * BaseScale;
-        IReadOnlyList<OverlayRow> rows = SortRows(renderDummy ? DummyRows : activeSession.Snapshot(), game, activeSession.LocalUsername);
-        bool showHeads = settings.ShowPlayerHeads.Value;
-        if (showHeads || uploadedPlayerHeads.Count > 0)
-            PreparePlayerHeadTextures(gfx, showHeads ? rows : []);
         TexturePath? dummySkin = renderDummy && showHeads ? steveSkin ??= LoadSteveHead() : null;
         List<TableColumn> columns = GetColumns(game);
         float tableTextHeight = gfx.MeasureText("Ag", TextScale * scale).Y;
@@ -201,6 +223,45 @@ internal sealed class HiveStatsVisual : IDisposable
             DrawPane(gfx, columns, columnEdges, rows, tableLeft, tableTop, headerHeight, rowHeight,
                 scale, lineWidth, headInset, headSize, nameOffset, grid, dummySkin,
                 textShadowOffset, headShadowOffset);
+        }
+        finally
+        {
+            gfx.FontShadowType = previousShadow;
+        }
+    }
+
+    private void DrawJoinBanner(RendererCommon2D gfx, string message, TexturePath? head, float visibility)
+    {
+        const float margin = 3f;
+        const float horizontalPadding = 6f;
+        const float verticalPadding = 3f;
+        const float headSize = 18f;
+        const float headGap = 6f;
+        const float shadowOffset = 0.75f;
+        float headWidth = head is null ? 0f : headSize + headGap;
+        float textWidth = Math.Min(460f, gfx.Width - (margin + horizontalPadding) * 2f - headWidth);
+        if (visibility <= 0f || textWidth <= 0f)
+            return;
+
+        float scale = Math.Min(1.5f, textWidth / gfx.MeasureText(message, 1f).X);
+        Vec2 textSize = gfx.MeasureText(message, scale);
+        float width = headWidth + textSize.X + horizontalPadding * 2f;
+        float height = Math.Max(head is null ? 0f : headSize, textSize.Y) + verticalPadding * 2f;
+        float left = (gfx.Width - width) / 2f;
+        float top = margin - (1f - visibility) * (height + margin + shadowOffset);
+        float centerY = top + height / 2f;
+        float contentLeft = left + horizontalPadding;
+
+        using var opacity = gfx.PushOpacity(visibility);
+        gfx.FillRoundedRectangle(Rect.FromSize(left, top, width, height), new ColorF(0, 0, 0, 80), 5f);
+        if (head is not null)
+            DrawShadowedHead(gfx, Rect.FromSize(contentLeft, centerY - headSize / 2f, headSize, headSize), head, shadowOffset);
+
+        FontShadowType previousShadow = gfx.FontShadowType;
+        gfx.FontShadowType = FontShadowType.NoShadow;
+        try
+        {
+            DrawShadowedText(gfx, contentLeft + headWidth, centerY - textSize.Y / 2f, Text, message, scale, shadowOffset);
         }
         finally
         {
@@ -380,7 +441,8 @@ internal sealed class HiveStatsVisual : IDisposable
         return TexturePath.PersistentData($"player-heads/{textureName}.png");
     }
 
-    private void PreparePlayerHeadTextures(RendererCommon2D gfx, IReadOnlyList<OverlayRow> rows)
+    private void PreparePlayerHeadTextures(RendererCommon2D gfx, IReadOnlyList<OverlayRow> rows, string? bannerPlayer,
+        PlayerHeadImage? bannerHead)
     {
         HashSet<string> activeNames = new(StringComparer.OrdinalIgnoreCase);
         foreach (OverlayRow row in rows)
@@ -389,16 +451,13 @@ internal sealed class HiveStatsVisual : IDisposable
                 continue;
 
             activeNames.Add(row.Username);
-            if (uploadedPlayerHeads.TryGetValue(row.Username, out UploadedPlayerHead? existing) &&
-                existing.SkinId.Equals(playerHead.SkinId, StringComparison.Ordinal))
-                continue;
-
-            if (existing is not null)
-                gfx.UnloadTexture(existing.Path);
-
-            string textureName = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(row.Username.ToLowerInvariant())));
-            TexturePath path = SaveHeadTexture(textureName, playerHead);
-            uploadedPlayerHeads[row.Username] = new UploadedPlayerHead(playerHead.SkinId, path);
+            PreparePlayerHeadTexture(gfx, row.Username, playerHead);
+        }
+        if (bannerPlayer is not null)
+        {
+            activeNames.Add(bannerPlayer);
+            if (bannerHead is not null)
+                PreparePlayerHeadTexture(gfx, bannerPlayer, bannerHead);
         }
 
         foreach (string username in uploadedPlayerHeads.Keys.Where(name => !activeNames.Contains(name)).ToArray())
@@ -406,6 +465,21 @@ internal sealed class HiveStatsVisual : IDisposable
             gfx.UnloadTexture(uploadedPlayerHeads[username].Path);
             uploadedPlayerHeads.Remove(username);
         }
+    }
+
+    private void PreparePlayerHeadTexture(RendererCommon2D gfx, string username, PlayerHeadImage playerHead)
+    {
+        if (uploadedPlayerHeads.TryGetValue(username, out UploadedPlayerHead? existing))
+        {
+            if (existing.SkinId.Equals(playerHead.SkinId, StringComparison.Ordinal))
+                return;
+
+            gfx.UnloadTexture(existing.Path);
+        }
+
+        string textureName = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(username.ToLowerInvariant())));
+        TexturePath path = SaveHeadTexture(textureName, playerHead);
+        uploadedPlayerHeads[username] = new UploadedPlayerHead(playerHead.SkinId, path);
     }
 
     private string GetValue(StatColumn kind, OverlayRow row) => kind switch

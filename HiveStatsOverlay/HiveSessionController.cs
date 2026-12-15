@@ -17,6 +17,7 @@ internal sealed partial class HiveSessionController : IDisposable
     private readonly HiveApiClient api;
     private readonly CancellationToken pluginEjectionToken;
     private readonly HiveStatsSettings settings;
+    private readonly PlayerNotifier playerNotifier;
     private readonly ObservedTaskCollection backgroundTasks = new();
     private readonly ConcurrentDictionary<string, OverlayRow> rows = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> missingPlayers = new(StringComparer.OrdinalIgnoreCase);
@@ -49,12 +50,18 @@ internal sealed partial class HiveSessionController : IDisposable
         this.api = api;
         this.pluginEjectionToken = pluginEjectionToken;
         this.settings = settings;
+        playerNotifier = new PlayerNotifier(settings, pluginEjectionToken);
         sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(pluginEjectionToken);
     }
 
     public bool IsInMatch => isInMatch;
     public HiveGame CurrentGame => (HiveGame)Volatile.Read(ref currentGame);
     public string LocalUsername => Volatile.Read(ref localUsername);
+
+    public (PlayerJoinNotice Notice, float Visibility)? GetActivePlayerNotice() =>
+        isInMatch && CurrentGame == HiveGame.BedWars ? playerNotifier.GetActiveBanner() : null;
+
+    public PlayerHeadImage? GetPlayerHead(string username) => playerHeads.GetValueOrDefault(username);
 
     public IReadOnlyList<OverlayRow> Snapshot()
     {
@@ -197,6 +204,8 @@ internal sealed partial class HiveSessionController : IDisposable
 
         nextRosterPoll = now + TimeSpan.FromMilliseconds(250);
         RefreshRoster();
+        if (isInMatch && CurrentGame == HiveGame.BedWars)
+            playerNotifier.CheckRoster(rows, LocalUsername);
     }
 
     private void RefreshRoster()
@@ -271,7 +280,8 @@ internal sealed partial class HiveSessionController : IDisposable
         if (Onix.World is not { } world)
             return;
 
-        bool showHeads = settings.ShowPlayerHeads.Value;
+        bool showHeads = settings.ShowPlayerHeads.Value ||
+            (CurrentGame == HiveGame.BedWars && settings.EnableNotification.Value);
         bool detectTeamColors = settings.DetectTeamColors.Value;
         if (!detectTeamColors && !teamColorCodes.IsEmpty)
             teamColorCodes.Clear();
@@ -712,6 +722,7 @@ internal sealed partial class HiveSessionController : IDisposable
         eliminatedPlayers.Clear();
         teamColorCodes.Clear();
         playerHeads.Clear();
+        playerNotifier.Reset();
     }
 
     public void RequestExcludedUsername(string username)
@@ -749,6 +760,7 @@ internal sealed partial class HiveSessionController : IDisposable
         Onix.Events.Session.Chat.CommandResponse -= OnCommandResponse;
         Onix.Events.Session.Chat.Receive -= OnChatReceive;
         Onix.Events.Session.Chat.SendCommand -= OnSendCommand;
+        playerNotifier.Dispose();
         sessionCancellation.Cancel();
         backgroundTasks.WaitAll(TimeSpan.FromSeconds(5));
         sessionCancellation.Dispose();
