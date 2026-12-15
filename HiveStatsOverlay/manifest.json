@@ -12,6 +12,7 @@
     "Utility"
   ],
   "runtime_version": 8,
+  "has_toggle_key": false,
   "target_assembly": "HiveStatsOverlay.dll",
   "repository_url": "https://github.com/Beavermon/hive-overlay"
 }

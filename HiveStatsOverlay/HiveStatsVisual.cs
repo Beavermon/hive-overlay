@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using OnixRuntime.Api;
+using OnixRuntime.Api.Inputs;
 using OnixRuntime.Api.Maths;
 using OnixRuntime.Api.OnixClient;
 using OnixRuntime.Api.Rendering;
@@ -56,50 +58,73 @@ internal sealed class HiveStatsVisual : IDisposable
         Dummy("Nick", PlayerStatsStatus.Nicked)
     ];
 
-    private readonly HiveSessionController session;
     private readonly OnixRuntime.Plugin.OnixPluginSaveManager saveManager;
-    private readonly OnixModuleVisual module;
+    private readonly HudEditorModule module;
     private readonly HiveStatsSettings settings;
     private readonly string playerHeadTextureDirectory;
     private readonly Dictionary<string, UploadedPlayerHead> uploadedPlayerHeads = new(StringComparer.OrdinalIgnoreCase);
+    private HiveSessionController? session;
     private TexturePath? steveSkin;
     private long retrySteveHeadAt = long.MinValue;
+    private volatile InputKey.Type pressedViewKey;
+    private volatile bool overlayVisible = true;
 
-    public HiveStatsVisual(HiveSessionController session, OnixRuntime.Plugin.OnixPluginSaveManager saveManager, HiveStatsSettings settings, string pluginPersistentDataPath)
+    public HiveStatsVisual(OnixRuntime.Plugin.OnixPluginSaveManager saveManager, HiveStatsSettings settings, string pluginPersistentDataPath)
     {
-        this.session = session;
         this.saveManager = saveManager;
         this.settings = settings;
         playerHeadTextureDirectory = Path.Combine(pluginPersistentDataPath, "player-heads");
-        module = new OnixModuleVisual(
-            "Hive Stats Overlay",
-            "Displays Hive stats of players in your game",
-            new Vec2(20, 50),
-            OnixModuleVisual.VisualAnchor.TopLeft,
-            new Vec2(300, 45),
-            "hive_stats_overlay",
-            true
-        );
-
-        module.Render += Render;
-        module.Enabled = true;
+        module = new HudEditorModule();
         saveManager.TrackModule(module);
+        module.Enabled = false;
+        Onix.Events.Rendering.HudRender += Render;
+        Onix.Events.Input.Input += OnInput;
+        Onix.Events.Input.InputReset += ResetViewKey;
     }
 
-    private void Render(OnixModuleVisual visual, RendererCommon2D gfx, float _)
+    public void SetSession(HiveSessionController? activeSession)
     {
-        bool renderDummy = settings.RenderDummyTable.Value;
-        if (!renderDummy && !session.IsInMatch)
+        ResetViewKey();
+        overlayVisible = true;
+        Volatile.Write(ref session, activeSession);
+        module.Enabled = activeSession is not null;
+    }
+
+    private bool OnInput(InputKey key, bool isDown)
+    {
+        if (!isDown && key == pressedViewKey)
+            ResetViewKey();
+        if (isDown && Volatile.Read(ref session) is not null &&
+            key != InputKey.None && key != pressedViewKey && key == settings.ViewOverlayKey.Value)
         {
-            visual.Size = new Vec2(0, 0);
-            return;
+            pressedViewKey = key.Value;
+            if (!settings.HoldToShow.Value)
+                overlayVisible = !overlayVisible;
         }
 
-        HiveGame game = session.CurrentGame;
+        return false;
+    }
+
+    private void ResetViewKey() => pressedViewKey = InputKey.None.Value;
+
+    private void Render(RendererCommon2D gfx, float _)
+    {
+        HiveSessionController? activeSession = Volatile.Read(ref session);
+        bool renderDummy = settings.RenderDummyTable.Value;
+        InputKey.Type pressed = pressedViewKey;
+        bool isVisible = settings.HoldToShow.Value
+            ? pressed != InputKey.None.Value && settings.ViewOverlayKey.Value == pressed
+            : overlayVisible;
+        if (activeSession is null || !isVisible || (!renderDummy && !activeSession.IsInMatch))
+            return;
+
+        using var hudTransform = gfx.PushTransformation(TransformationMatrix.Identity(), multiplyPrevious: false);
+
+        HiveGame game = activeSession.CurrentGame;
         if (game == HiveGame.Unknown)
             game = HiveGame.BedWars;
         float scale = settings.UiScale.Value * BaseScale;
-        IReadOnlyList<OverlayRow> rows = SortRows(renderDummy ? DummyRows : session.Snapshot(), game);
+        IReadOnlyList<OverlayRow> rows = SortRows(renderDummy ? DummyRows : activeSession.Snapshot(), game, activeSession.LocalUsername);
         bool showHeads = settings.ShowPlayerHeads.Value;
         if (showHeads || uploadedPlayerHeads.Count > 0)
             PreparePlayerHeadTextures(gfx, showHeads ? rows : []);
@@ -115,9 +140,9 @@ internal sealed class HiveStatsVisual : IDisposable
         float rowHeight = rowContentHeight + PlayerRowPadding * paddingScale * 2 + lineWidth;
         float headInset = showHeads ? PlayerHeadBorderGap * scale : scale;
         float headSize = 0f;
-        float rawWidth = Onix.Gui.RawScreenSize.X;
-        float renderWidth = gfx.Width;
-        float pixelsPerUnit = rawWidth > 0f && renderWidth > 0f ? rawWidth / renderWidth : 1f;
+        float pixelsPerUnit = Onix.Gui.GuiScale;
+        if (!float.IsFinite(pixelsPerUnit) || pixelsPerUnit <= 0f)
+            pixelsPerUnit = 1f;
         if (showHeads)
         {
             float desiredHeadPixels = (rowHeight - lineWidth - headInset * 2) * pixelsPerUnit;
@@ -150,9 +175,7 @@ internal sealed class HiveStatsVisual : IDisposable
                 columnEdges[index] += extraWidth;
         float tableWidth = columnEdges[^1] + lineWidth;
         float height = titleHeight + headerHeight + rows.Count * rowHeight + lineWidth;
-        visual.Size = new Vec2(tableWidth, height);
-
-        Rect area = visual.Area;
+        Rect area = module.GetTableArea(new Vec2(tableWidth, height));
         ColorF background = new(15, 15, 15, Alpha(settings.BackgroundOpacity.Value));
         ColorF grid = new(79, 79, 89, Alpha(settings.BorderOpacity.Value));
         float rounding = settings.Rounding.Value * scale;
@@ -431,9 +454,8 @@ internal sealed class HiveStatsVisual : IDisposable
         };
     }
 
-    private IReadOnlyList<OverlayRow> SortRows(IReadOnlyList<OverlayRow> rows, HiveGame game)
+    private IReadOnlyList<OverlayRow> SortRows(IReadOnlyList<OverlayRow> rows, HiveGame game, string localName)
     {
-        string localName = session.LocalUsername;
         IOrderedEnumerable<OverlayRow> ordered = rows
             .OrderBy(row => localName.Length != 0 && row.Username.Equals(localName, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .ThenBy(row => row.Stats.Status == PlayerStatsStatus.Ready ? 0 : 1);
@@ -598,7 +620,9 @@ internal sealed class HiveStatsVisual : IDisposable
 
     public void Dispose()
     {
-        module.Render -= Render;
+        Onix.Events.Input.Input -= OnInput;
+        Onix.Events.Input.InputReset -= ResetViewKey;
+        Onix.Events.Rendering.HudRender -= Render;
         saveManager.UntrackModule(module);
         module.Dispose();
         steveSkin?.Dispose();
@@ -611,4 +635,42 @@ internal sealed class HiveStatsVisual : IDisposable
     }
 
     private sealed record UploadedPlayerHead(string SkinId, TexturePath Path);
+
+    private sealed class HudEditorModule() : OnixModuleVisual(
+        "Hive Stats Overlay",
+        "Displays Hive stats of players in your game",
+        new Vec2(20, 50),
+        VisualAnchor.TopLeft,
+        PreviewSize,
+        "hive_stats_overlay",
+        true)
+    {
+        private static readonly Vec2 PreviewSize = new(180, 90);
+
+        public override void Load(JsonNode data)
+        {
+            base.Load(data);
+            Size = PreviewSize;
+        }
+
+        public Rect GetTableArea(Vec2 size)
+        {
+            Rect preview = Area;
+            float left = preview.X + (preview.Width - size.X) * HorizontalAlignment;
+            return Rect.FromSize(new Vec2(left, preview.Y), size);
+        }
+
+        private float HorizontalAlignment => ExpandDirection switch
+        {
+            ModuleExpandDirection.TopLeft or ModuleExpandDirection.BottomLeft or ModuleExpandDirection.CenterLeft => 1f,
+            ModuleExpandDirection.TopCenter or ModuleExpandDirection.BottomCenter or ModuleExpandDirection.Center => 0.5f,
+            ModuleExpandDirection.Automatic => Anchor switch
+            {
+                VisualAnchor.TopRight or VisualAnchor.BottomRight or VisualAnchor.CenterRight => 1f,
+                VisualAnchor.TopCenter or VisualAnchor.BottomCenter or VisualAnchor.Center => 0.5f,
+                _ => 0f
+            },
+            _ => 0f
+        };
+    }
 }

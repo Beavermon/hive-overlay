@@ -1,3 +1,4 @@
+using OnixRuntime.Api.Inputs;
 using OnixRuntime.Api.OnixClient;
 using OnixRuntime.Api.OnixClient.Settings;
 
@@ -12,7 +13,10 @@ internal sealed class HiveStatsSettings
     public readonly OnixSettingFloat TableWidth;
     public readonly OnixSettingFloat TableHeight;
     public readonly OnixSettingBool NickDetection;
-    public readonly OnixSettingTextbox ExcludedUsername;
+    public readonly ExcludedPlayersSetting ExcludedUsername;
+    public readonly OnixSettingBool DetectTeamColors;
+    public readonly OnixSettingBool HoldToShow;
+    public readonly OnixSettingKeybind ViewOverlayKey;
     public readonly OnixSettingBool RenderDummyTable;
     public readonly OnixSettingBool ShowPlayerHeads;
     public readonly OnixSettingBool TextShadow;
@@ -22,6 +26,9 @@ internal sealed class HiveStatsSettings
 
     public HiveStatsSettings(OnixModule module)
     {
+        ViewOverlayKey = new OnixSettingKeybind(module, "View Overlay", "toggle_overlay_key", InputKey.Type.Tab, "Hold or press this key to show the overlay.");
+        HoldToShow = new OnixSettingBool(module, "Hold to Show Overlay", "hold_to_show_overlay", false,
+            "Show the overlay only while View Overlay is held. When off, each press shows or hides it.");
         UiScale = new OnixSettingFloat(module, "UI Scale", "ui_scale", 1f, 0.5f, 2.5f);
         Rounding = new OnixSettingFloat(module, "Rounding", "rounding", 4f, 0f, 16f);
         BackgroundOpacity = new OnixSettingFloat(module, "Background Opacity", "background_opacity", 0.94f, 0f, 1f);
@@ -29,20 +36,14 @@ internal sealed class HiveStatsSettings
         new OnixSettingCategory(module, "Layout", "Customize the table dimensions and orientation.", 2, true);
         TableWidth = new OnixSettingFloat(module, "Table Width", "table_width", 1f, 0.25f, 3f, "Adjust horizontal table spacing. Use UI Scale to shrink the full overlay.");
         TableHeight = new OnixSettingFloat(module, "Table Length", "table_length", 1f, 0.25f, 3f, "Adjust vertical table spacing and total length. Use UI Scale to shrink the full overlay.");
-        new OnixSettingCategory(module, "Misc", "Other overlay options.", 5, true);
-        ExcludedUsername = new OnixSettingTextbox(
-            module,
-            "Excluded Username",
-            "excluded_username",
-            "",
-            256,
-            "Exclude the OPPS from showing up, separate names using commas.",
-            (_, setting, _) => ExcludedUsernameChanged?.Invoke(((OnixSettingTextbox)setting).ValueText)
-        );
+        new OnixSettingCategory(module, "Misc", "Other overlay options.", 6, true);
+        DetectTeamColors = new OnixSettingBool(module, "Detect Team Colors", "detect_team_colors", true, "Use team colors for player names.");
         NickDetection = new OnixSettingBool(module, "Nick Detection", "nick_detection", true, "Highlights usernames missing from Hive's player registry. This is heuristic and may not be 100% accurate.");
         RenderDummyTable = new OnixSettingBool(module, "Render Dummy Table", "render_dummy_table", false, "Show sample rows anywhere for visual testing, including a probable nick.");
         ShowPlayerHeads = new OnixSettingBool(module, "Show Heads", "show_player_heads", true, "Show player heads next to usernames.");
         TextShadow = new OnixSettingBool(module, "Text Shadow", "text_shadow", true, "Draw a shadow behind overlay text.");
+        ExcludedUsername = new ExcludedPlayersSetting(module, (_, setting, _) =>
+            ExcludedUsernameChanged?.Invoke(((ExcludedPlayersSetting)setting).ValueText));
         AddGame(module, HiveGame.BedWars, "bed", PlayerSortMode.Wins,
             [(PlayerSortMode.Wins, "Wins"), (PlayerSortMode.Fkdr, "FKDR"), (PlayerSortMode.Kdr, "KD"), (PlayerSortMode.WinRate, "Winrate"), (PlayerSortMode.Level, "Level"), (PlayerSortMode.Name, "Name")],
             [(StatColumn.Fkdr, "FKDR"), (StatColumn.Kdr, "KD"), (StatColumn.WinRate, "Winrate"), (StatColumn.Level, "Level"), (StatColumn.Beds, "Beds"), (StatColumn.GamesPlayed, "Games Played")]);

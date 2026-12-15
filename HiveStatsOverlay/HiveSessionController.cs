@@ -25,7 +25,7 @@ internal sealed partial class HiveSessionController : IDisposable
     private readonly ConcurrentDictionary<string, PlayerHeadImage> playerHeads = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource sessionCancellation;
     private DateTimeOffset nextRosterPoll = DateTimeOffset.MinValue;
-    private DateTimeOffset nextTeamColorPoll = DateTimeOffset.MinValue;
+    private DateTimeOffset nextPlayerAppearancePoll = DateTimeOffset.MinValue;
     private DateTimeOffset rosterCaptureReadyAt = DateTimeOffset.MinValue;
     private DateTimeOffset nextFailedStatsRetry = DateTimeOffset.MinValue;
     private int currentGame;
@@ -56,13 +56,17 @@ internal sealed partial class HiveSessionController : IDisposable
     public HiveGame CurrentGame => (HiveGame)Volatile.Read(ref currentGame);
     public string LocalUsername => Volatile.Read(ref localUsername);
 
-    public IReadOnlyList<OverlayRow> Snapshot() => rows.Values
-        .Select(row => row with
-        {
-            TeamColorCode = teamColorCodes.TryGetValue(row.Username, out char code) ? code : null,
-            PlayerHead = playerHeads.TryGetValue(row.Username, out PlayerHeadImage? head) ? head : null
-        })
-        .ToArray();
+    public IReadOnlyList<OverlayRow> Snapshot()
+    {
+        bool detectTeamColors = settings.DetectTeamColors.Value;
+        return rows.Values
+            .Select(row => row with
+            {
+                TeamColorCode = detectTeamColors && teamColorCodes.TryGetValue(row.Username, out char code) ? code : null,
+                PlayerHead = playerHeads.TryGetValue(row.Username, out PlayerHeadImage? head) ? head : null
+            })
+            .ToArray();
+    }
 
     public void Start()
     {
@@ -131,7 +135,10 @@ internal sealed partial class HiveSessionController : IDisposable
     private void OnTick()
     {
         if (Interlocked.Exchange(ref excludedUsernameRefreshRequested, 0) != 0)
+        {
             RemoveExcludedRosterEntry();
+            nextRosterPoll = DateTimeOffset.MinValue;
+        }
 
         bool wasHive = isHive;
         if (hiveConnectionCheckPending && Onix.LocalPlayer is not null && Onix.World is not null)
@@ -170,10 +177,10 @@ internal sealed partial class HiveSessionController : IDisposable
             connectionPollingEnabled = true;
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (now >= nextTeamColorPoll)
+        if (now >= nextPlayerAppearancePoll)
         {
-            nextTeamColorPoll = now + TimeSpan.FromMilliseconds(250);
-            RefreshTeamColors();
+            nextPlayerAppearancePoll = now + TimeSpan.FromMilliseconds(250);
+            RefreshPlayerAppearance();
         }
         if (connectionPollingEnabled)
         {
@@ -259,15 +266,21 @@ internal sealed partial class HiveSessionController : IDisposable
         }
     }
 
-    private void RefreshTeamColors()
+    private void RefreshPlayerAppearance()
     {
         if (Onix.World is not { } world)
             return;
 
         bool showHeads = settings.ShowPlayerHeads.Value;
-        HashSet<string>? seenPlayers = showHeads ? new(StringComparer.OrdinalIgnoreCase) : null;
+        bool detectTeamColors = settings.DetectTeamColors.Value;
+        if (!detectTeamColors && !teamColorCodes.IsEmpty)
+            teamColorCodes.Clear();
         if (!showHeads)
             playerHeads.Clear();
+        if (!showHeads && !detectTeamColors)
+            return;
+
+        HashSet<string>? seenPlayers = showHeads ? new(StringComparer.OrdinalIgnoreCase) : null;
         try
         {
             foreach (var connectedPlayer in world.ServerConnectedPlayers)
@@ -288,6 +301,9 @@ internal sealed partial class HiveSessionController : IDisposable
                             CropPlayerHead(skin.SkinImage, skinId) is { } newHead)
                             playerHeads[username] = newHead;
                     }
+
+                    if (!detectTeamColors)
+                        continue;
 
                     Player? player = connectedPlayer.ClientPlayer;
                     if (player is null)
@@ -702,7 +718,6 @@ internal sealed partial class HiveSessionController : IDisposable
     {
         HashSet<string> excluded = username
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(name => name.Length != 0)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         Volatile.Write(ref excludedUsernames, excluded);
         Interlocked.Exchange(ref excludedUsernameRefreshRequested, 1);
