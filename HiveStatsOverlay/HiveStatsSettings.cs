@@ -25,6 +25,8 @@ internal sealed class HiveStatsSettings
     private readonly OnixSettingFloat notifierWinRate;
     private readonly OnixSettingInt notifierLevel;
     private readonly OnixSettingFloat notifierKdr;
+    private readonly OnixSettingFloat sgNotifierKdr;
+    private readonly OnixSettingInt sgNotifierLevel;
     private readonly Dictionary<HiveGame, GameDisplaySettings> games = [];
 
     public event Action<string>? ExcludedUsernameChanged;
@@ -49,14 +51,17 @@ internal sealed class HiveStatsSettings
         TextShadow = new OnixSettingBool(module, "Text Shadow", "text_shadow", true, "Draw a shadow behind overlay text.");
         ExcludedUsername = new ExcludedPlayersSetting(module, (_, setting, _) =>
             ExcludedUsernameChanged?.Invoke(((ExcludedPlayersSetting)setting).ValueText));
-        new OnixSettingCategory(module, "Player Notifier (BW Only)", "Alert when a joining BedWars player meets any active minimum.", 5, false);
-        EnableNotification = new OnixSettingBool(module, "Enable Notif", "notifier_show_banner", false);
+        new OnixSettingCategory(module, "Player Notifier", "Alert when a joining player meets any active minimum for BedWars (BW) or Survival Games (SG).", 7, false);
+        EnableNotification = new OnixSettingBool(module, "Enable Notifications (BW & SG)", "notifier_show_banner", false);
         const string thresholdDescription = "Set to 0 to ignore this stat.";
-        notifierFkdr = new OnixSettingFloat(module, "Minimum FKDR", "notifier_fkdr", 5f, 0f, 100f, thresholdDescription);
-        notifierWinRate = new OnixSettingFloat(module, "Minimum Win Rate (%)", "notifier_win_rate", 50f, 0f, 100f, thresholdDescription);
-        notifierLevel = new OnixSettingInt(module, "Minimum Level", "notifier_level", 70, 0, 1000,
+        notifierFkdr = new OnixSettingFloat(module, "BW Minimum FKDR", "notifier_fkdr", 5f, 0f, 100f, thresholdDescription);
+        notifierWinRate = new OnixSettingFloat(module, "BW Minimum Win Rate (%)", "notifier_win_rate", 50f, 0f, 100f, thresholdDescription);
+        notifierLevel = new OnixSettingInt(module, "BW Minimum Level", "notifier_level", 70, 0, 1000,
             "Each prestige adds 100 levels. Set to 0 to ignore level.");
-        notifierKdr = new OnixSettingFloat(module, "Minimum KDR", "notifier_kdr", 5f, 0f, 100f, thresholdDescription);
+        notifierKdr = new OnixSettingFloat(module, "BW Minimum KDR", "notifier_kdr", 5f, 0f, 100f, thresholdDescription);
+        sgNotifierKdr = new OnixSettingFloat(module, "SG Minimum KDR", "sg_notifier_kdr", 5f, 0f, 100f, thresholdDescription);
+        sgNotifierLevel = new OnixSettingInt(module, "SG Minimum Level", "sg_notifier_level", 70, 0, 1000, thresholdDescription);
+
         AddGame(module, HiveGame.BedWars, "bed", PlayerSortMode.Wins,
             [(PlayerSortMode.Wins, "Wins"), (PlayerSortMode.Fkdr, "FKDR"), (PlayerSortMode.Kdr, "KD"), (PlayerSortMode.WinRate, "Winrate"), (PlayerSortMode.Level, "Level"), (PlayerSortMode.Name, "Name")],
             [(StatColumn.Fkdr, "FKDR"), (StatColumn.Kdr, "KD"), (StatColumn.WinRate, "Winrate"), (StatColumn.Level, "Level"), (StatColumn.Beds, "Beds"), (StatColumn.GamesPlayed, "Games Played")]);
@@ -81,8 +86,12 @@ internal sealed class HiveStatsSettings
             [(StatColumn.Wins, "Wins"), (StatColumn.Losses, "Losses"), (StatColumn.WinRate, "Winrate"), (StatColumn.GamesPlayed, "Games Played"), (StatColumn.Level, "Level"), (StatColumn.Kdr, "KDR"), (StatColumn.FlagsCaptured, "Flags")]);
     }
 
-    public PlayerNotificationThresholds GetNotificationThresholds() =>
-        new(notifierFkdr.Value, notifierWinRate.Value, notifierLevel.Value, notifierKdr.Value);
+    public PlayerNotificationThresholds GetNotificationThresholds(HiveGame game) => game switch
+    {
+        HiveGame.BedWars => new(notifierFkdr.Value, notifierWinRate.Value, notifierLevel.Value, notifierKdr.Value),
+        HiveGame.SurvivalGames => new(0, 0, sgNotifierLevel.Value, sgNotifierKdr.Value),
+        _ => default
+    };
 
     private void AddGame(
         OnixModule module,

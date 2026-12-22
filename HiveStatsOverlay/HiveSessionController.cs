@@ -54,12 +54,14 @@ internal sealed partial class HiveSessionController : IDisposable
         sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(pluginEjectionToken);
     }
 
+    private bool SupportsPlayerNotifications => CurrentGame is HiveGame.BedWars or HiveGame.SurvivalGames;
+
     public bool IsInMatch => isInMatch;
     public HiveGame CurrentGame => (HiveGame)Volatile.Read(ref currentGame);
     public string LocalUsername => Volatile.Read(ref localUsername);
 
     public (PlayerJoinNotice Notice, float Visibility)? GetActivePlayerNotice() =>
-        isInMatch && CurrentGame == HiveGame.BedWars ? playerNotifier.GetActiveBanner() : null;
+        isInMatch && SupportsPlayerNotifications ? playerNotifier.GetActiveBanner() : null;
 
     public PlayerHeadImage? GetPlayerHead(string username) => playerHeads.GetValueOrDefault(username);
 
@@ -204,8 +206,8 @@ internal sealed partial class HiveSessionController : IDisposable
 
         nextRosterPoll = now + TimeSpan.FromMilliseconds(250);
         RefreshRoster();
-        if (isInMatch && CurrentGame == HiveGame.BedWars)
-            playerNotifier.CheckRoster(rows, LocalUsername);
+        if (isInMatch && SupportsPlayerNotifications)
+            playerNotifier.CheckRoster(rows, LocalUsername, CurrentGame);
     }
 
     private void RefreshRoster()
@@ -281,7 +283,7 @@ internal sealed partial class HiveSessionController : IDisposable
             return;
 
         bool showHeads = settings.ShowPlayerHeads.Value ||
-            (CurrentGame == HiveGame.BedWars && settings.EnableNotification.Value);
+            (SupportsPlayerNotifications && settings.EnableNotification.Value);
         bool detectTeamColors = settings.DetectTeamColors.Value;
         if (!detectTeamColors && !teamColorCodes.IsEmpty)
             teamColorCodes.Clear();

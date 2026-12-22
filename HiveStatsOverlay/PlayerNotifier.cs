@@ -13,7 +13,7 @@ internal sealed class PlayerNotifier(HiveStatsSettings settings, CancellationTok
     private long nextAlertAt;
     private bool disposed;
 
-    public void CheckRoster(IEnumerable<KeyValuePair<string, OverlayRow>> roster, string localUsername)
+    public void CheckRoster(IEnumerable<KeyValuePair<string, OverlayRow>> roster, string localUsername, HiveGame game)
     {
         lock (gate)
         {
@@ -28,7 +28,7 @@ internal sealed class PlayerNotifier(HiveStatsSettings settings, CancellationTok
                 nextAlertAt = 0;
             }
 
-            PlayerNotificationThresholds thresholds = enabled ? settings.GetNotificationThresholds() : default;
+            PlayerNotificationThresholds thresholds = enabled ? settings.GetNotificationThresholds(game) : default;
             foreach (var (username, row) in roster)
             {
                 if (row.Stats.Status != PlayerStatsStatus.Ready ||
