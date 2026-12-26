@@ -35,7 +35,7 @@ internal sealed partial class HiveSessionController : IDisposable
     private string gameCode = "";
     private string localUsername = "";
     private HashSet<string> excludedUsernames = new(StringComparer.OrdinalIgnoreCase);
-    private int excludedUsernameRefreshRequested;
+    private string appliedExclusions = "";
     private volatile bool isHive;
     private volatile bool isInMatch;
     private bool matchStarted;
@@ -72,7 +72,7 @@ internal sealed partial class HiveSessionController : IDisposable
             .Select(row => row with
             {
                 TeamColorCode = detectTeamColors && teamColorCodes.TryGetValue(row.Username, out char code) ? code : null,
-                PlayerHead = playerHeads.TryGetValue(row.Username, out PlayerHeadImage? head) ? head : null
+                PlayerHead = playerHeads.GetValueOrDefault(row.Username)
             })
             .ToArray();
     }
@@ -143,7 +143,7 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private void OnTick()
     {
-        if (Interlocked.Exchange(ref excludedUsernameRefreshRequested, 0) != 0)
+        if (ApplyExclusions(settings.ExcludedUsername.ValueText))
         {
             RemoveExcludedRosterEntry();
             nextRosterPoll = DateTimeOffset.MinValue;
@@ -284,15 +284,15 @@ internal sealed partial class HiveSessionController : IDisposable
 
         bool showHeads = settings.ShowPlayerHeads.Value ||
             (SupportsPlayerNotifications && settings.EnableNotification.Value);
-        bool detectTeamColors = settings.DetectTeamColors.Value;
-        if (!detectTeamColors && !teamColorCodes.IsEmpty)
+        bool readTags = settings.DetectTeamColors.Value;
+        if (!readTags && !teamColorCodes.IsEmpty)
             teamColorCodes.Clear();
         if (!showHeads)
             playerHeads.Clear();
-        if (!showHeads && !detectTeamColors)
+        if (!showHeads && !readTags)
             return;
 
-        HashSet<string>? seenPlayers = showHeads ? new(StringComparer.OrdinalIgnoreCase) : null;
+        HashSet<string> seenPlayers = new(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var connectedPlayer in world.ServerConnectedPlayers)
@@ -301,7 +301,7 @@ internal sealed partial class HiveSessionController : IDisposable
                 if (username.Length == 0)
                     continue;
 
-                seenPlayers?.Add(username);
+                seenPlayers.Add(username);
                 try
                 {
                     if (showHeads)
@@ -314,27 +314,12 @@ internal sealed partial class HiveSessionController : IDisposable
                             playerHeads[username] = newHead;
                     }
 
-                    if (!detectTeamColors)
-                        continue;
-
-                    Player? player = connectedPlayer.ClientPlayer;
-                    if (player is null)
-                        continue;
-
-                    string nametag = player.Nametag ?? "";
-                    string nametagName = CleanUsername(nametag);
-                    char? code = ExtractTeamColorCode(nametag);
-                    if (code.HasValue)
+                    if (readTags && connectedPlayer.ClientPlayer is { } player)
                     {
-                        teamColorCodes[username] = code.Value;
-                        if (nametagName.Length != 0)
-                            teamColorCodes[nametagName] = code.Value;
-                    }
-                    else
-                    {
-                        teamColorCodes.TryRemove(username, out _);
-                        if (nametagName.Length != 0)
-                            teamColorCodes.TryRemove(nametagName, out _);
+                        if (ParseTeamColor(player.Nametag ?? "", username) is { } color)
+                            teamColorCodes[username] = color;
+                        else
+                            teamColorCodes.TryRemove(username, out _);
                     }
                 }
                 catch (Exception)
@@ -342,12 +327,12 @@ internal sealed partial class HiveSessionController : IDisposable
                 }
             }
 
-            if (seenPlayers is not null)
-            {
-                foreach (string username in playerHeads.Keys)
-                    if (!seenPlayers.Contains(username))
-                        playerHeads.TryRemove(username, out _);
-            }
+            foreach (string username in playerHeads.Keys)
+                if (!seenPlayers.Contains(username))
+                    playerHeads.TryRemove(username, out _);
+            foreach (string username in teamColorCodes.Keys)
+                if (!seenPlayers.Contains(username))
+                    teamColorCodes.TryRemove(username, out _);
         }
         catch (Exception)
         {
@@ -389,6 +374,24 @@ internal sealed partial class HiveSessionController : IDisposable
         }
 
         return new PlayerHeadImage(skinId, pixels);
+    }
+
+    private static char? ParseTeamColor(string nametag, string username)
+    {
+        foreach (string line in nametag.Split('\n'))
+        {
+            string text = CleanUsername(line);
+            if (!text.Equals(username, StringComparison.OrdinalIgnoreCase) &&
+                !text.StartsWith(username + " ", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            char? color = ExtractTeamColorCode(line);
+            if ((color == 'i' && text.EndsWith("[U]", StringComparison.OrdinalIgnoreCase)) ||
+                (color == 'a' && text.EndsWith("[+]", StringComparison.Ordinal)))
+                return null;
+            return color;
+        }
+        return null;
     }
 
     private static char? ExtractTeamColorCode(string nametag)
@@ -727,20 +730,22 @@ internal sealed partial class HiveSessionController : IDisposable
         playerNotifier.Reset();
     }
 
-    public void RequestExcludedUsername(string username)
+    private bool ApplyExclusions(string text)
     {
-        HashSet<string> excluded = username
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        if (text == appliedExclusions)
+            return false;
+
+        excludedUsernames = text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        Volatile.Write(ref excludedUsernames, excluded);
-        Interlocked.Exchange(ref excludedUsernameRefreshRequested, 1);
+        appliedExclusions = text;
+        return true;
     }
 
-    private bool IsExcludedUsername(string username) => Volatile.Read(ref excludedUsernames).Contains(username);
+    private bool IsExcludedUsername(string username) => excludedUsernames.Contains(username);
 
     private void RemoveExcludedRosterEntry()
     {
-        foreach (string excluded in Volatile.Read(ref excludedUsernames))
+        foreach (string excluded in excludedUsernames)
         {
             rows.TryRemove(excluded, out _);
             missingPlayers.TryRemove(excluded, out _);
@@ -771,6 +776,6 @@ internal sealed partial class HiveSessionController : IDisposable
     [GeneratedRegex("You are connected to server(?: name)?\\s+(?<server>[A-Z][A-Z0-9-]*)", RegexOptions.IgnoreCase)]
     private static partial Regex ConnectionResponseRegex();
 
-    [GeneratedRegex("(?:§|&)[0-9A-FK-ORP-T]", RegexOptions.IgnoreCase)]
+    [GeneratedRegex("(?:§|&)[0-9A-FI-PRS-T]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex FormattingRegex();
 }

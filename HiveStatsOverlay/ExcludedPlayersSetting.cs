@@ -8,24 +8,25 @@ using OnixRuntime.Api.Rendering;
 
 namespace HiveStatsOverlay;
 
-internal sealed class ExcludedPlayersSetting(OnixModule module, OnixSetting.SettingChangedDelegate onChanged)
+internal sealed class ExcludedPlayersSetting(OnixModule module)
     : OnixSettingCustom(
         module,
         Onix.Client.SettingRegistry.RegisterSettingType<ExcludedPlayersSettingRenderer>("excluded_players"),
         "excluded_username",
         "Excluded Players",
         "",
-        onChanged,
+        null,
         false)
 {
-    public string ValueText { get; private set; } = "";
+    private volatile string valueText = "wsppdaniel, beavermone, veqlia, bluupur";
+    public string ValueText => valueText;
 
     public void SetText(string text, bool isInit = false)
     {
         if (ValueText == text)
             return;
 
-        ValueText = text;
+        valueText = text;
         CallValueChangedCallback(isInit);
     }
 
@@ -47,7 +48,7 @@ internal sealed class ExcludedPlayersSettingRenderer : OnixSettingRenderer
     public ExcludedPlayersSettingRenderer(OnixSetting setting) : base(setting)
     {
         this.setting = (ExcludedPlayersSetting)setting;
-        textbox = new OnixTextbox(256, this.setting.ValueText, "seperate with commas");
+        textbox = new OnixTextbox(256, this.setting.ValueText, "separate with commas");
         registry = Onix.Client.SettingRegistry;
         registry.OnSettingMenuClosed += BlurTextbox;
     }

@@ -29,8 +29,6 @@ internal sealed class HiveStatsSettings
     private readonly OnixSettingInt sgNotifierLevel;
     private readonly Dictionary<HiveGame, GameDisplaySettings> games = [];
 
-    public event Action<string>? ExcludedUsernameChanged;
-
     public HiveStatsSettings(OnixModule module)
     {
         ViewOverlayKey = new OnixSettingKeybind(module, "View Overlay", "toggle_overlay_key", InputKey.Type.Tab, "Hold or press this key to show the overlay.");
@@ -49,8 +47,7 @@ internal sealed class HiveStatsSettings
         RenderDummyTable = new OnixSettingBool(module, "Render Dummy Table", "render_dummy_table", false, "Show sample rows anywhere for visual testing, including a probable nick.");
         ShowPlayerHeads = new OnixSettingBool(module, "Show Heads", "show_player_heads", true, "Show player heads next to usernames.");
         TextShadow = new OnixSettingBool(module, "Text Shadow", "text_shadow", true, "Draw a shadow behind overlay text.");
-        ExcludedUsername = new ExcludedPlayersSetting(module, (_, setting, _) =>
-            ExcludedUsernameChanged?.Invoke(((ExcludedPlayersSetting)setting).ValueText));
+        ExcludedUsername = new ExcludedPlayersSetting(module);
         new OnixSettingCategory(module, "Player Notifier", "Alert when a joining player meets any active minimum for BedWars (BW) or Survival Games (SG).", 7, false);
         EnableNotification = new OnixSettingBool(module, "Enable Notifications (BW & SG)", "notifier_show_banner", false);
         const string thresholdDescription = "Set to 0 to ignore this stat.";
