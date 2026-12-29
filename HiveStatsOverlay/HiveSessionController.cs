@@ -39,8 +39,10 @@ internal sealed partial class HiveSessionController : IDisposable
     private volatile bool isHive;
     private volatile bool isInMatch;
     private bool matchStarted;
-    private bool hiveConnectionCheckPending = true;
-    private bool connectionPollingEnabled = true;
+    private long nextAddressCheck;
+    private long nextConnectionProbe;
+    private int probesRemaining;
+    private bool hadHubSelector;
     private bool waitingForNextGame;
     private string completedServer = "";
     private bool disposed;
@@ -95,7 +97,8 @@ internal sealed partial class HiveSessionController : IDisposable
     private void OnSessionJoined()
     {
         isHive = false;
-        hiveConnectionCheckPending = true;
+        nextAddressCheck = 0;
+        localUsername = "";
         waitingForNextGame = false;
         completedServer = "";
         Volatile.Write(ref dimensionTransitionGame, (int)HiveGame.Unknown);
@@ -113,7 +116,8 @@ internal sealed partial class HiveSessionController : IDisposable
         isHive = false;
         isInMatch = false;
         matchStarted = false;
-        connectionPollingEnabled = false;
+        probesRemaining = 0;
+        hadHubSelector = false;
         waitingForNextGame = false;
         completedServer = "";
     }
@@ -135,10 +139,28 @@ internal sealed partial class HiveSessionController : IDisposable
         Volatile.Write(ref currentGame, (int)HiveGame.Unknown);
         isInMatch = false;
         matchStarted = false;
-        connectionPollingEnabled = true;
+        hadHubSelector = false;
+        BeginConnectionProbe();
+        nextPlayerAppearancePoll = DateTimeOffset.MinValue;
         nextRosterPoll = DateTimeOffset.MinValue;
         rosterCaptureReadyAt = DateTimeOffset.MinValue;
         nextFailedStatsRetry = DateTimeOffset.MinValue;
+    }
+
+    private void BeginConnectionProbe()
+    {
+        probesRemaining = 4;
+        nextConnectionProbe = 0;
+    }
+
+    private bool TakeConnectionProbe(long now)
+    {
+        if (probesRemaining == 0 || now < nextConnectionProbe)
+            return false;
+
+        probesRemaining = isHive ? probesRemaining - 1 : 0;
+        nextConnectionProbe = now + (1000L << (3 - probesRemaining));
+        return true;
     }
 
     private void OnTick()
@@ -149,41 +171,26 @@ internal sealed partial class HiveSessionController : IDisposable
             nextRosterPoll = DateTimeOffset.MinValue;
         }
 
-        bool wasHive = isHive;
-        if (hiveConnectionCheckPending && Onix.LocalPlayer is not null && Onix.World is not null)
-        {
-            string connected = Onix.ConnectionInfo.ConnectedIp ?? "";
-            string joined = Onix.ConnectionInfo.JoinedIp ?? "";
-            if (connected.Length != 0 || joined.Length != 0)
-            {
-                isHive = IsHiveConnection();
-                hiveConnectionCheckPending = false;
-            }
-        }
-
-        if (!isHive)
-        {
-            if (wasHive || isInMatch || rows.Count != 0 || eliminatedPlayers.Count != 0)
-                ClearRoster();
-            gameCode = "";
-            Volatile.Write(ref currentGame, (int)HiveGame.Unknown);
-            Volatile.Write(ref dimensionTransitionGame, (int)HiveGame.Unknown);
-            localUsername = "";
-            isInMatch = false;
-            matchStarted = false;
-            waitingForNextGame = false;
-            completedServer = "";
-
-            if (connectionPollingEnabled && Onix.LocalPlayer is not null && Onix.World is not null)
-            {
-                connectionPollingEnabled = false;
-                Onix.Game.ExecuteCommand("/connection");
-            }
+        if (Onix.LocalPlayer is null || Onix.World is null || sessionCancellation.IsCancellationRequested)
             return;
+
+        long ticks = Environment.TickCount64;
+        if (!isHive && ticks >= nextAddressCheck)
+        {
+            nextAddressCheck = ticks + 1000;
+            if (IsHiveConnection())
+            {
+                isHive = true;
+                BeginConnectionProbe();
+            }
         }
 
-        if (!wasHive)
-            connectionPollingEnabled = true;
+        if (isHive && UpdateHubStateFromInventory())
+            return;
+        if (TakeConnectionProbe(ticks))
+            Onix.Game.ExecuteCommand("/connection");
+        if (!isHive)
+            return;
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (now >= nextPlayerAppearancePoll)
@@ -191,14 +198,6 @@ internal sealed partial class HiveSessionController : IDisposable
             nextPlayerAppearancePoll = now + TimeSpan.FromMilliseconds(250);
             RefreshPlayerAppearance();
         }
-        if (connectionPollingEnabled)
-        {
-            connectionPollingEnabled = false;
-            Onix.Game.ExecuteCommand("/connection");
-        }
-
-        if (UpdateHubStateFromInventory())
-            return;
         UpdateMatchStartFromPlayer();
 
         if (now < nextRosterPoll)
@@ -555,7 +554,14 @@ internal sealed partial class HiveSessionController : IDisposable
         bool hasGameSelector = player.Inventory.Slots.Any(stack =>
             StripFormatting(stack.CustomName).Trim().Equals("Game Selector [Use]", StringComparison.OrdinalIgnoreCase));
         if (!hasGameSelector)
+        {
+            if (hadHubSelector)
+                BeginNextGameDetection();
+            hadHubSelector = false;
             return false;
+        }
+
+        hadHubSelector = true;
 
         if (isInMatch || !gameCode.Contains("HUB", StringComparison.OrdinalIgnoreCase))
         {
@@ -567,7 +573,7 @@ internal sealed partial class HiveSessionController : IDisposable
             ClearRoster();
         }
 
-        connectionPollingEnabled = false;
+        probesRemaining = 0;
         return true;
     }
 
@@ -575,7 +581,7 @@ internal sealed partial class HiveSessionController : IDisposable
     {
         waitingForNextGame = false;
         completedServer = "";
-        connectionPollingEnabled = true;
+        BeginConnectionProbe();
     }
 
     private void UpdateMatchStartFromPlayer()
@@ -591,7 +597,7 @@ internal sealed partial class HiveSessionController : IDisposable
     private void MarkMatchStarted()
     {
         matchStarted = true;
-        connectionPollingEnabled = false;
+        probesRemaining = 0;
     }
 
     private bool OnSendCommand(string command)
@@ -628,17 +634,21 @@ internal sealed partial class HiveSessionController : IDisposable
         gameCode = "";
         Volatile.Write(ref currentGame, (int)HiveGame.Unknown);
         ClearRoster();
-        connectionPollingEnabled = probeConnection;
+        probesRemaining = 0;
+        if (probeConnection)
+            BeginConnectionProbe();
     }
 
     private void ApplyConnectionServer(string server)
     {
+        if (sessionCancellation.IsCancellationRequested)
+            return;
+        probesRemaining = 0;
         isHive = true;
         bool isHub = server.Contains("HUB", StringComparison.OrdinalIgnoreCase);
         HiveGame detectedGame = isHub ? HiveGame.Unknown : HiveGames.FromServer(server);
         if (waitingForNextGame && detectedGame != HiveGame.Unknown && server.Equals(completedServer, StringComparison.OrdinalIgnoreCase))
         {
-            connectionPollingEnabled = false;
             return;
         }
         if (waitingForNextGame && detectedGame != HiveGame.Unknown)
@@ -659,12 +669,9 @@ internal sealed partial class HiveSessionController : IDisposable
         if (!isInMatch)
         {
             matchStarted = false;
-            connectionPollingEnabled = false;
             ClearRoster();
             return;
         }
-
-        connectionPollingEnabled = false;
 
         if (!wasInMatch || previousGame != detectedGame || !previousServer.Equals(server, StringComparison.OrdinalIgnoreCase))
         {

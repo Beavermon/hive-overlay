@@ -80,14 +80,20 @@ internal sealed class HiveStatsVisual : IDisposable
         Onix.Events.Rendering.HudRender += Render;
         Onix.Events.Input.Input += OnInput;
         Onix.Events.Input.InputReset += ResetViewKey;
+        Onix.Events.Session.SessionJoined += ResetVisibility;
     }
 
     public void SetSession(HiveSessionController? activeSession)
     {
-        ResetViewKey();
-        overlayVisible = true;
+        ResetVisibility();
         Volatile.Write(ref session, activeSession);
         module.Enabled = activeSession is not null;
+    }
+
+    private void ResetVisibility()
+    {
+        ResetViewKey();
+        overlayVisible = true;
     }
 
     private bool OnInput(InputKey key, bool isDown)
@@ -696,6 +702,7 @@ internal sealed class HiveStatsVisual : IDisposable
     {
         Onix.Events.Input.Input -= OnInput;
         Onix.Events.Input.InputReset -= ResetViewKey;
+        Onix.Events.Session.SessionJoined -= ResetVisibility;
         Onix.Events.Rendering.HudRender -= Render;
         saveManager.UntrackModule(module);
         module.Dispose();
