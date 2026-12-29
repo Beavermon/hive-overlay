@@ -55,7 +55,7 @@ internal sealed class HiveStatsVisual : IDisposable
         Dummy("beaver6", 20, 0, 100, 25, 120, 100, 60, 40),
         Dummy("beavermon7", 10, 0, 50, 8, 40, 50, 18, 12),
         Dummy("beavereight", PlayerStatsStatus.NoData),
-        Dummy("Nick", PlayerStatsStatus.Nicked)
+        Dummy("beavernine", PlayerStatsStatus.NoData)
     ];
 
     private readonly OnixRuntime.Plugin.OnixPluginSaveManager saveManager;
@@ -80,13 +80,16 @@ internal sealed class HiveStatsVisual : IDisposable
         Onix.Events.Rendering.HudRender += Render;
         Onix.Events.Input.Input += OnInput;
         Onix.Events.Input.InputReset += ResetViewKey;
-        Onix.Events.Session.SessionJoined += ResetVisibility;
     }
 
     public void SetSession(HiveSessionController? activeSession)
     {
+        if (session is { } previous)
+            previous.FirstGameDetected -= ResetVisibility;
         ResetVisibility();
         Volatile.Write(ref session, activeSession);
+        if (activeSession is not null)
+            activeSession.FirstGameDetected += ResetVisibility;
         module.Enabled = activeSession is not null;
     }
 
@@ -300,16 +303,11 @@ internal sealed class HiveStatsVisual : IDisposable
         float backgroundOpacity = settings.BackgroundOpacity.Value;
         ColorF header = new(48, 48, 51, Alpha(backgroundOpacity));
         ColorF alternateRow = new(35, 35, 37, Alpha(backgroundOpacity * 235f / 255f));
-        ColorF nickRow = new(78, 52, 21, Alpha(backgroundOpacity * 235f / 255f));
         gfx.FillRectangle(new Rect(left, top, right, top + headerHeight), header);
-        for (int index = 0; index < rows.Count; index++)
+        for (int index = 1; index < rows.Count; index += 2)
         {
-            ColorF? background = IsProbableNick(rows[index]) ? nickRow : (index & 1) == 1 ? alternateRow : null;
-            if (background is { } color)
-            {
-                float rowTop = top + headerHeight + index * rowHeight;
-                gfx.FillRectangle(new Rect(left, rowTop, right, rowTop + rowHeight), color);
-            }
+            float rowTop = top + headerHeight + index * rowHeight;
+            gfx.FillRectangle(new Rect(left, rowTop, right, rowTop + rowHeight), alternateRow);
         }
 
         DrawGrid(gfx, columnEdges, left, top, right, bottom, rows.Count, headerHeight, rowHeight, lineWidth, grid);
@@ -517,7 +515,7 @@ internal sealed class HiveStatsVisual : IDisposable
         {
             if (row.TeamColorCode is { } code && TeamColors.TryGetValue(code, out ColorF teamColor))
                 return teamColor;
-            return IsProbableNick(row) ? Gold : Text;
+            return Text;
         }
         if (row.Stats.Status != PlayerStatsStatus.Ready)
             return Text;
@@ -637,14 +635,12 @@ internal sealed class HiveStatsVisual : IDisposable
     private string StatusText(PlayerStatsStatus status) => status switch
     {
         PlayerStatsStatus.Loading => "...",
-        PlayerStatsStatus.NoData or PlayerStatsStatus.Nicked => "n/a",
+        PlayerStatsStatus.NoData => "n/a",
         PlayerStatsStatus.RateLimited => "429",
         PlayerStatsStatus.Unauthorized => "401",
         PlayerStatsStatus.InvalidResponse => "ERR",
         _ => "OFF"
     };
-
-    private bool IsProbableNick(OverlayRow row) => settings.NickDetection.Value && row.Stats.Status == PlayerStatsStatus.Nicked;
 
     private static ColorF RatioColor(double value) =>
         value >= 10 ? DarkBlue : value >= 5 ? Red : value >= 3 ? Green : value >= 1.5 ? Gold : Gray;
@@ -702,14 +698,15 @@ internal sealed class HiveStatsVisual : IDisposable
     {
         Onix.Events.Input.Input -= OnInput;
         Onix.Events.Input.InputReset -= ResetViewKey;
-        Onix.Events.Session.SessionJoined -= ResetVisibility;
         Onix.Events.Rendering.HudRender -= Render;
+        if (session is not null)
+            SetSession(null);
         saveManager.UntrackModule(module);
         module.Dispose();
         steveSkin?.Dispose();
     }
 
-    private sealed class TableColumn(string header, StatColumn kind)
+    private readonly struct TableColumn(string header, StatColumn kind)
     {
         public string Header { get; } = header;
         public StatColumn Kind { get; } = kind;

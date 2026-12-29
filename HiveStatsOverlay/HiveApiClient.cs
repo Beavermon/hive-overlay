@@ -9,13 +9,12 @@ internal sealed class HiveApiClient : IDisposable
     private static readonly TimeSpan SuccessTtl = TimeSpan.FromHours(6);
     private static readonly TimeSpan SuccessRetention = TimeSpan.FromHours(72);
     private static readonly TimeSpan NoDataTtl = TimeSpan.FromMinutes(30);
-    private static readonly TimeSpan NickedTtl = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan UnauthorizedTtl = TimeSpan.FromHours(6);
     private static readonly TimeSpan FailureTtl = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan MinimumRequestSpacing = TimeSpan.FromMilliseconds(500);
     private const int MaxCacheEntries = 1024;
     private static readonly HiveGame[] SupportedGames = Enum.GetValues<HiveGame>()
-        .Where(game => game != HiveGame.Unknown && game.ApiCode().Length != 0)
+        .Where(game => game.ApiCode().Length != 0)
         .ToArray();
 
     private readonly HttpClient http;
@@ -109,7 +108,7 @@ internal sealed class HiveApiClient : IDisposable
         }
         catch (Exception)
         {
-            results = SupportedGames.ToDictionary(game => game, game => Error(username, PlayerStatsStatus.Unavailable));
+            results = ProfileResults(Error(username, PlayerStatsStatus.Unavailable));
         }
 
         try
@@ -145,12 +144,8 @@ internal sealed class HiveApiClient : IDisposable
                 stale.Stats.Status == PlayerStatsStatus.Ready &&
                 stale.RetainUntil > now)
             {
-                ttl = result.Status switch
-                {
-                    PlayerStatsStatus.RateLimited => RateLimitTtl(result),
-                    PlayerStatsStatus.Unauthorized => UnauthorizedTtl,
-                    _ => FailureTtl
-                };
+                if (result.Status is not (PlayerStatsStatus.RateLimited or PlayerStatsStatus.Unauthorized))
+                    ttl = FailureTtl;
                 result = stale.Stats with { Username = username };
                 retainUntil = stale.RetainUntil;
                 results[game] = result;
@@ -168,7 +163,6 @@ internal sealed class HiveApiClient : IDisposable
     {
         PlayerStatsStatus.Ready => SuccessTtl,
         PlayerStatsStatus.NoData => NoDataTtl,
-        PlayerStatsStatus.Nicked => NickedTtl,
         PlayerStatsStatus.RateLimited => RateLimitTtl(stats),
         PlayerStatsStatus.Unauthorized => UnauthorizedTtl,
         _ => FailureTtl
@@ -193,7 +187,7 @@ internal sealed class HiveApiClient : IDisposable
             using HttpResponseMessage response = await http.GetAsync($"lookup/players/{escaped}", cancellationToken);
             if (!response.IsSuccessStatusCode)
             {
-                PlayerStats error = await ErrorFromResponseAsync(username, response, cancellationToken);
+                PlayerStats error = ErrorFromResponse(username, response);
                 return ProfileResults(error);
             }
 
@@ -216,14 +210,7 @@ internal sealed class HiveApiClient : IDisposable
             using JsonDocument document = JsonDocument.Parse(json);
             JsonElement response = document.RootElement;
             if (response.TryGetProperty("success", out JsonElement success) && success.ValueKind == JsonValueKind.False)
-            {
-                string errorMessage = GetErrorMessage(response);
-                PlayerStats error = Error(username,
-                    errorMessage.StartsWith("Invalid identifier", StringComparison.OrdinalIgnoreCase)
-                        ? PlayerStatsStatus.Nicked
-                        : PlayerStatsStatus.NoData);
-                return ProfileResults(error);
-            }
+                return ProfileResults(Error(username, PlayerStatsStatus.NoData));
             if (!response.TryGetProperty("data", out JsonElement data) ||
                 !data.TryGetProperty("statistics", out JsonElement statistics) ||
                 statistics.ValueKind != JsonValueKind.Object)
@@ -257,7 +244,7 @@ internal sealed class HiveApiClient : IDisposable
     private static Dictionary<HiveGame, PlayerStats> ProfileResults(PlayerStats stats) =>
         SupportedGames.ToDictionary(game => game, _ => stats);
 
-    private static async Task<PlayerStats> ErrorFromResponseAsync(string username, HttpResponseMessage response, CancellationToken cancellationToken)
+    private static PlayerStats ErrorFromResponse(string username, HttpResponseMessage response)
     {
         if ((int)response.StatusCode == 429)
             return Error(username, PlayerStatsStatus.RateLimited, GetRetryAt(response));
@@ -266,35 +253,7 @@ internal sealed class HiveApiClient : IDisposable
         if (response.StatusCode is not (HttpStatusCode.BadRequest or HttpStatusCode.NotFound))
             return Error(username, PlayerStatsStatus.Unavailable);
 
-        string body = await response.Content.ReadAsStringAsync(cancellationToken);
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(body);
-            string message = GetErrorMessage(document.RootElement);
-            return Error(username,
-                message.StartsWith("Invalid identifier", StringComparison.OrdinalIgnoreCase)
-                    ? PlayerStatsStatus.Nicked
-                    : PlayerStatsStatus.NoData);
-        }
-        catch (JsonException)
-        {
-            return Error(username, PlayerStatsStatus.NoData);
-        }
-    }
-
-    private static string GetErrorMessage(JsonElement response)
-    {
-        if (response.TryGetProperty("error", out JsonElement error))
-        {
-            if (error.ValueKind == JsonValueKind.String)
-                return error.GetString() ?? "";
-            if (error.ValueKind == JsonValueKind.Object &&
-                error.TryGetProperty("message", out JsonElement nestedMessage))
-                return nestedMessage.GetString() ?? "";
-        }
-        return response.TryGetProperty("message", out JsonElement message) && message.ValueKind == JsonValueKind.String
-            ? message.GetString() ?? ""
-            : "";
+        return Error(username, PlayerStatsStatus.NoData);
     }
 
     private static PlayerStats ReadStats(string username, JsonElement root) => new()
@@ -351,7 +310,7 @@ internal sealed class HiveApiClient : IDisposable
             DateTimeOffset now = DateTimeOffset.UtcNow;
             foreach ((string key, CacheEntry entry) in stored)
             {
-                if (entry.RetainUntil > now)
+                if (entry.RetainUntil > now && Enum.IsDefined(entry.Stats.Status))
                     cache[key] = entry;
             }
             TrimCache(now);

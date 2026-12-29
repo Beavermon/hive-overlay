@@ -12,7 +12,6 @@ internal sealed class HiveStatsSettings
     public readonly OnixSettingFloat BorderOpacity;
     public readonly OnixSettingFloat TableWidth;
     public readonly OnixSettingFloat TableHeight;
-    public readonly OnixSettingBool NickDetection;
     public readonly ExcludedPlayersSetting ExcludedUsername;
     public readonly OnixSettingBool DetectTeamColors;
     public readonly OnixSettingBool HoldToShow;
@@ -41,10 +40,9 @@ internal sealed class HiveStatsSettings
         new OnixSettingCategory(module, "Layout", "Customize the table dimensions and orientation.", 2, true);
         TableWidth = new OnixSettingFloat(module, "Table Width", "table_width", 1f, 0.25f, 3f, "Adjust horizontal table spacing. Use UI Scale to shrink the full overlay.");
         TableHeight = new OnixSettingFloat(module, "Table Length", "table_length", 1f, 0.25f, 3f, "Adjust vertical table spacing and total length. Use UI Scale to shrink the full overlay.");
-        new OnixSettingCategory(module, "Misc", "Other overlay options.", 6, true);
+        new OnixSettingCategory(module, "Misc", "Other overlay options.", 5, true);
         DetectTeamColors = new OnixSettingBool(module, "Detect Team Colors", "detect_team_colors", true, "Use team colors for player names.");
-        NickDetection = new OnixSettingBool(module, "Nick Detection", "nick_detection", true, "Highlights usernames missing from Hive's player registry. This is heuristic and may not be 100% accurate.");
-        RenderDummyTable = new OnixSettingBool(module, "Render Dummy Table", "render_dummy_table", false, "Show sample rows anywhere for visual testing, including a probable nick.");
+        RenderDummyTable = new OnixSettingBool(module, "Render Dummy Table", "render_dummy_table", false, "Show sample rows anywhere for visual testing.");
         ShowPlayerHeads = new OnixSettingBool(module, "Show Heads", "show_player_heads", true, "Show player heads next to usernames.");
         TextShadow = new OnixSettingBool(module, "Text Shadow", "text_shadow", true, "Draw a shadow behind overlay text.");
         ExcludedUsername = new ExcludedPlayersSetting(module);

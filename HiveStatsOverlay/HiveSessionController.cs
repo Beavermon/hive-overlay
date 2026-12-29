@@ -41,8 +41,12 @@ internal sealed partial class HiveSessionController : IDisposable
     private bool matchStarted;
     private long nextAddressCheck;
     private long nextConnectionProbe;
+    private long nextRecoveryProbe;
+    private long lastProbeAt = -1000;
     private int probesRemaining;
     private bool hadHubSelector;
+    private long lobbySignalUntil;
+    private bool firstGamePending = true;
     private bool waitingForNextGame;
     private string completedServer = "";
     private bool disposed;
@@ -59,6 +63,8 @@ internal sealed partial class HiveSessionController : IDisposable
     private bool SupportsPlayerNotifications => CurrentGame is HiveGame.BedWars or HiveGame.SurvivalGames;
 
     public bool IsInMatch => isInMatch;
+    public bool IsHive => isHive;
+    public event Action? FirstGameDetected;
     public HiveGame CurrentGame => (HiveGame)Volatile.Read(ref currentGame);
     public string LocalUsername => Volatile.Read(ref localUsername);
 
@@ -82,8 +88,6 @@ internal sealed partial class HiveSessionController : IDisposable
     public void Start()
     {
         Onix.Events.Session.Tick += OnTick;
-        Onix.Events.Session.SessionJoined += OnSessionJoined;
-        Onix.Events.Session.SessionLeft += OnSessionLeft;
         Onix.Events.Session.DimensionChanged += OnDimensionChanged;
         Onix.Events.Session.Title.Title += OnTitleMessage;
         Onix.Events.Session.Title.Subtitle += OnTitleMessage;
@@ -92,34 +96,6 @@ internal sealed partial class HiveSessionController : IDisposable
         Onix.Events.Session.Chat.Receive += OnChatReceive;
         Onix.Events.Session.Chat.SendCommand += OnSendCommand;
         ResetLobby();
-    }
-
-    private void OnSessionJoined()
-    {
-        isHive = false;
-        nextAddressCheck = 0;
-        localUsername = "";
-        waitingForNextGame = false;
-        completedServer = "";
-        Volatile.Write(ref dimensionTransitionGame, (int)HiveGame.Unknown);
-        ResetLobby();
-    }
-
-    private void OnSessionLeft()
-    {
-        sessionCancellation.Cancel();
-        ClearRoster();
-        gameCode = "";
-        Volatile.Write(ref currentGame, (int)HiveGame.Unknown);
-        Volatile.Write(ref dimensionTransitionGame, (int)HiveGame.Unknown);
-        localUsername = "";
-        isHive = false;
-        isInMatch = false;
-        matchStarted = false;
-        probesRemaining = 0;
-        hadHubSelector = false;
-        waitingForNextGame = false;
-        completedServer = "";
     }
 
     private void OnDimensionChanged(OnixRuntime.Api.World.Dimension _)
@@ -140,6 +116,8 @@ internal sealed partial class HiveSessionController : IDisposable
         isInMatch = false;
         matchStarted = false;
         hadHubSelector = false;
+        lobbySignalUntil = 0;
+        nextRecoveryProbe = 0;
         BeginConnectionProbe();
         nextPlayerAppearancePoll = DateTimeOffset.MinValue;
         nextRosterPoll = DateTimeOffset.MinValue;
@@ -155,16 +133,28 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private bool TakeConnectionProbe(long now)
     {
-        if (probesRemaining == 0 || now < nextConnectionProbe)
+        if (now - lastProbeAt < 1000 || now < nextConnectionProbe)
             return false;
 
-        probesRemaining = isHive ? probesRemaining - 1 : 0;
-        nextConnectionProbe = now + (1000L << (3 - probesRemaining));
+        if (probesRemaining == 0)
+        {
+            if (!isHive || isInMatch || waitingForNextGame || hadHubSelector || now < nextRecoveryProbe)
+                return false;
+        }
+        else
+        {
+            probesRemaining = isHive ? probesRemaining - 1 : 0;
+            nextConnectionProbe = now + (1000L << (3 - probesRemaining));
+        }
+        lastProbeAt = now;
+        nextRecoveryProbe = now + 15000;
         return true;
     }
 
     private void OnTick()
     {
+        if (disposed)
+            return;
         if (ApplyExclusions(settings.ExcludedUsername.ValueText))
         {
             RemoveExcludedRosterEntry();
@@ -185,7 +175,7 @@ internal sealed partial class HiveSessionController : IDisposable
             }
         }
 
-        if (isHive && UpdateHubStateFromInventory())
+        if (isHive && ticks >= lobbySignalUntil && UpdateHubStateFromInventory())
             return;
         if (TakeConnectionProbe(ticks))
             Onix.Game.ExecuteCommand("/connection");
@@ -265,14 +255,17 @@ internal sealed partial class HiveSessionController : IDisposable
         {
             if (eliminatedPlayers.ContainsKey(username) || IsExcludedUsername(username))
                 continue;
-            if (rows.TryAdd(username, new OverlayRow(username, PlayerStats.Loading(username))))
+
+            rows.TryGetValue(username, out OverlayRow? previous);
+            if (previous is not null && (!retryFailedStats || !IsRetryable(previous.Stats.Status)))
+                continue;
+
+            OverlayRow loading = new(username, PlayerStats.Loading(username));
+            bool refreshStarted = previous is null
+                ? rows.TryAdd(username, loading)
+                : rows.TryUpdate(username, loading, previous);
+            if (refreshStarted)
                 backgroundTasks.Track(FetchForRosterAsync(username, game, generation, sessionCancellation.Token));
-            else if (retryFailedStats && rows.TryGetValue(username, out OverlayRow? row) && IsRetryable(row.Stats.Status))
-            {
-                OverlayRow loading = new(username, PlayerStats.Loading(username));
-                if (rows.TryUpdate(username, loading, row))
-                    backgroundTasks.Track(FetchForRosterAsync(username, game, generation, sessionCancellation.Token));
-            }
         }
     }
 
@@ -495,10 +488,22 @@ internal sealed partial class HiveSessionController : IDisposable
 
     private bool OnTitleMessage(string text)
     {
+        if (!isInMatch && Environment.TickCount64 >= lobbySignalUntil && !sessionCancellation.IsCancellationRequested &&
+            StripFormatting(text).TrimStart().StartsWith("Starting game in ", StringComparison.OrdinalIgnoreCase))
+        {
+            ObserveWaitingLobby();
+        }
         ObserveMatchStartSignal(text);
         ObserveRosterRemovalSignal(text);
         ObserveMatchEndSignal(text);
         return false;
+    }
+
+    private void ObserveWaitingLobby()
+    {
+        lobbySignalUntil = Environment.TickCount64 + 12000;
+        hadHubSelector = false;
+        BeginNextGameDetection();
     }
 
     private void ObserveMatchStartSignal(string value)
@@ -522,7 +527,7 @@ internal sealed partial class HiveSessionController : IDisposable
 
         if (message.Contains("Voting has ended!", StringComparison.OrdinalIgnoreCase))
         {
-            BeginNextGameDetection();
+            ObserveWaitingLobby();
             return;
         }
 
@@ -628,6 +633,7 @@ internal sealed partial class HiveSessionController : IDisposable
             return;
 
         waitingForNextGame = true;
+        lobbySignalUntil = 0;
         completedServer = gameCode;
         isInMatch = false;
         matchStarted = false;
@@ -643,10 +649,11 @@ internal sealed partial class HiveSessionController : IDisposable
     {
         if (sessionCancellation.IsCancellationRequested)
             return;
-        probesRemaining = 0;
         isHive = true;
         bool isHub = server.Contains("HUB", StringComparison.OrdinalIgnoreCase);
         HiveGame detectedGame = isHub ? HiveGame.Unknown : HiveGames.FromServer(server);
+        if (isHub && Environment.TickCount64 < lobbySignalUntil)
+            return;
         if (waitingForNextGame && detectedGame != HiveGame.Unknown && server.Equals(completedServer, StringComparison.OrdinalIgnoreCase))
         {
             return;
@@ -673,6 +680,14 @@ internal sealed partial class HiveSessionController : IDisposable
             return;
         }
 
+        probesRemaining = 0;
+        if (!wasInMatch)
+            lobbySignalUntil = Environment.TickCount64 + 1500;
+        if (firstGamePending)
+        {
+            firstGamePending = false;
+            FirstGameDetected?.Invoke();
+        }
         if (!wasInMatch || previousGame != detectedGame || !previousServer.Equals(server, StringComparison.OrdinalIgnoreCase))
         {
             ReplaceSessionCancellation();
@@ -765,8 +780,6 @@ internal sealed partial class HiveSessionController : IDisposable
             return;
         disposed = true;
         Onix.Events.Session.Tick -= OnTick;
-        Onix.Events.Session.SessionJoined -= OnSessionJoined;
-        Onix.Events.Session.SessionLeft -= OnSessionLeft;
         Onix.Events.Session.DimensionChanged -= OnDimensionChanged;
         Onix.Events.Session.Title.Title -= OnTitleMessage;
         Onix.Events.Session.Title.Subtitle -= OnTitleMessage;

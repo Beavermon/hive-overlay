@@ -69,8 +69,7 @@ internal enum PlayerStatsStatus
     RateLimited,
     Unauthorized,
     Unavailable,
-    InvalidResponse,
-    Nicked
+    InvalidResponse
 }
 
 internal enum PlayerSortMode
